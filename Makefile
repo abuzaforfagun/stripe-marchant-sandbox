@@ -1,4 +1,4 @@
-.PHONY: up down logs migrate test test-race vet lint tidy hooks
+.PHONY: up down logs migrate seed test test-race vet lint tidy hooks
 
 # Use the versioned git hooks in .githooks (run once per clone).
 hooks:
@@ -16,6 +16,10 @@ logs:
 # Apply pending migrations (starts db if needed, runs the one-shot migrate service).
 migrate:
 	docker compose up --build migrate
+
+# Load the 100 dev products (repeatable; needs `make up` or the db service running).
+seed:
+	docker compose exec -T db psql -U app -d marchent -v ON_ERROR_STOP=1 < backend/seed/seed.sql
 
 test:
 	cd backend && go test ./...

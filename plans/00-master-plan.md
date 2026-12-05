@@ -41,6 +41,7 @@ The versioned golang-migrate migrations in `backend/migrations/` are the only sc
 | 01 | [01-project-setup.md](01-project-setup.md) | Repo layout, config, Docker Compose, Postgres, migrations |
 | 01b | [01b-ci.md](01b-ci.md) | CI: GitHub Actions with Postgres, migrations up/down/up, tests with `-race` |
 | 02 | [02-database-schema.md](02-database-schema.md) | Schema, constraints, money, state machines |
+| 02b | [02b-seed-data.md](02b-seed-data.md) | Dev seed: 100 repeatable sample products (`make seed`) |
 | 03 | [03-orders-api.md](03-orders-api.md) | Orders and products API |
 | 04 | [04-idempotency.md](04-idempotency.md) | Idempotency keys for our API |
 | 05 | [05-payment-intents.md](05-payment-intents.md) | **Stripe starts here**: SDK, keys, Stripe idempotency, PaymentIntents and the client confirmation page |

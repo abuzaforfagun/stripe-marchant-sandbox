@@ -3,12 +3,9 @@ package http
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
 	"database/sql"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"io"
 	"log/slog"
 	"net/http"
 	"strconv"
@@ -17,21 +14,13 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/abuzaforfagun/stripe-marchant-sandbox/internal/db"
-	"github.com/abuzaforfagun/stripe-marchant-sandbox/internal/idempotency"
 	"github.com/abuzaforfagun/stripe-marchant-sandbox/internal/orders"
 )
-
-const maxBodyBytes = 64 << 10
 
 // Orders is the order domain the handlers need.
 type Orders interface {
 	Get(ctx context.Context, id string) (orders.Order, error)
 	Create(ctx context.Context, q db.DBTX, in orders.NewOrder) (orders.Order, error)
-}
-
-// Idempotent runs a handler once per (scope, key).
-type Idempotent interface {
-	Do(ctx context.Context, scope, key, hash string, h idempotency.Handler) (idempotency.Result, error)
 }
 
 type createOrderRequest struct {
@@ -62,14 +51,8 @@ func registerOrderRoutes(r *gin.Engine, d Deps, log *slog.Logger) {
 	})
 
 	r.POST("/orders", func(c *gin.Context) {
-		key := c.GetHeader("Idempotency-Key")
-		if _, err := uuid.Parse(key); err != nil || len(key) > 64 {
-			writeProblem(c, http.StatusBadRequest, "Idempotency-Key header is required and must be a UUID")
-			return
-		}
-		raw, err := io.ReadAll(http.MaxBytesReader(c.Writer, c.Request.Body, maxBodyBytes))
-		if err != nil {
-			writeProblem(c, http.StatusBadRequest, "request body is unreadable or too large")
+		key, raw, hash, ok := readIdempotentRequest(c)
+		if !ok {
 			return
 		}
 		in, err := parseCreateOrder(raw)
@@ -78,9 +61,8 @@ func registerOrderRoutes(r *gin.Engine, d Deps, log *slog.Logger) {
 			return
 		}
 
-		sum := sha256.Sum256(append([]byte(c.Request.Method+"\n"+c.Request.URL.Path+"\n"), raw...))
 		scope := "POST /orders:" + in.CustomerID
-		res, err := d.Idem.Do(c.Request.Context(), scope, key, hex.EncodeToString(sum[:]),
+		res, err := d.Idem.Do(c.Request.Context(), scope, key, hash,
 			func(ctx context.Context, tx *sql.Tx) (int, []byte, error) {
 				o, err := d.Orders.Create(ctx, tx, in)
 				var ve *orders.ValidationError
@@ -94,24 +76,13 @@ func registerOrderRoutes(r *gin.Engine, d Deps, log *slog.Logger) {
 				body, err := json.Marshal(o)
 				return http.StatusCreated, body, err
 			})
-		switch {
-		case errors.Is(err, idempotency.ErrInProgress), errors.Is(err, idempotency.ErrLockLost):
-			c.Header("Retry-After", "1")
-			writeProblem(c, http.StatusConflict, "a request with this Idempotency-Key is still in progress; retry shortly")
-		case errors.Is(err, idempotency.ErrMismatch):
-			writeProblem(c, http.StatusUnprocessableEntity, "Idempotency-Key was already used with a different request")
-		case err != nil:
-			serverError(c, log, err)
-		default:
-			if res.Replayed {
-				c.Header("Idempotent-Replayed", "true")
+		if err != nil {
+			if !writeIdempotencyError(c, err) {
+				serverError(c, log, err)
 			}
-			ct := "application/json"
-			if res.Code >= 400 {
-				ct = problemType
-			}
-			c.Data(res.Code, ct, res.Body)
+			return
 		}
+		writeSaved(c, res)
 	})
 }
 
@@ -137,9 +108,4 @@ func parseCreateOrder(raw []byte) (orders.NewOrder, error) {
 		return orders.NewOrder{}, err
 	}
 	return in, nil
-}
-
-func serverError(c *gin.Context, log *slog.Logger, err error) {
-	log.Error("request failed", "request_id", c.GetString("request_id"), "error", err)
-	writeProblem(c, http.StatusInternalServerError, "")
 }

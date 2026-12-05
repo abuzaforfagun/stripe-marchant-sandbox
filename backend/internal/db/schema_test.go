@@ -188,3 +188,43 @@ func TestIdempotencyKeyConstraints(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestPaymentConstraints(t *testing.T) {
+	pool := testPool(t)
+	ctx := context.Background()
+	order := newOrder(t, pool, "USD")
+	// Registered after newOrder, so it runs first: payments must go before their order.
+	t.Cleanup(func() { pool.ExecContext(ctx, `DELETE FROM payments WHERE order_id = $1`, order) })
+
+	insert := func(attempt int, pi, status string, amount int64, cur string) error {
+		_, err := pool.ExecContext(ctx,
+			`INSERT INTO payments (order_id, attempt, stripe_payment_intent_id, status, amount, currency) VALUES ($1, $2, $3, $4, $5, $6)`,
+			order, attempt, pi, status, amount, cur)
+		return err
+	}
+
+	if err := insert(1, "pi_first", "requires_payment_method", 1000, "USD"); err != nil {
+		t.Fatal(err)
+	}
+	// A second live payment for the same order is rejected, whatever live status it has.
+	for _, st := range []string{"requires_payment_method", "requires_action", "processing", "succeeded"} {
+		wantConstraint(t, insert(2, "pi_second", st, 1000, "USD"), "uq_payments_one_live_per_order")
+	}
+	wantConstraint(t, insert(2, "pi_first", "canceled", 1000, "USD"), "uq_payments_stripe_payment_intent_id")
+	wantConstraint(t, insert(1, "pi_other", "canceled", 1000, "USD"), "uq_payments_order_attempt")
+	wantConstraint(t, insert(2, "pi_other", "canceled", 0, "USD"), "ck_payments_amount_positive")
+	wantConstraint(t, insert(2, "pi_other", "canceled", 1000, "EUR"), "fk_payments_order")
+	wantConstraint(t, insert(2, "pi_other", "paid", 1000, "USD"), "ck_payments_status")
+	// No "failed": a declined PaymentIntent is still payable at Stripe, so it must stay live.
+	wantConstraint(t, insert(2, "pi_other", "failed", 1000, "USD"), "ck_payments_status")
+	wantConstraint(t, insert(2, "not-a-pi", "canceled", 1000, "USD"), "ck_payments_stripe_pi_id_format")
+	wantConstraint(t, insert(0, "pi_other", "canceled", 1000, "USD"), "ck_payments_attempt_positive")
+
+	// Once the live payment is canceled, a new attempt may go live.
+	if _, err := pool.ExecContext(ctx, `UPDATE payments SET status = 'canceled' WHERE stripe_payment_intent_id = 'pi_first'`); err != nil {
+		t.Fatal(err)
+	}
+	if err := insert(2, "pi_second", "requires_payment_method", 1000, "USD"); err != nil {
+		t.Fatalf("new attempt after a canceled one: %v", err)
+	}
+}

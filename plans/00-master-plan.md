@@ -51,12 +51,15 @@ The versioned golang-migrate migrations in `backend/migrations/` are the only sc
 | 09 | [09-reconciliation.md](09-reconciliation.md) | Reconciliation job against Stripe |
 | 10 | [10-testing.md](10-testing.md) | Unit, integration, concurrency and Stripe CLI tests |
 | 11 | [11-frontend-react.md](11-frontend-react.md) | React frontend: product list, checkout, order status |
+| 12 | [12-mcp-server.md](12-mcp-server.md) | Draft: read-only MCP server over our DB and Stripe |
+| 13 | [13-support-chatbot.md](13-support-chatbot.md) | Draft: support chatbot that answers from the same read-only tools |
 
 ## Milestones
 - **M1** (01-04): app + DB run in Compose, orders can be created idempotently. No Stripe account needed yet.
 - **M2** (05-06 + 11): a test card pays successfully from the React app, webhook marks the order paid, replays are harmless.
 - **M3** (07-09): ledger, fulfilment, refunds, reconciliation.
 - **M4** (10): concurrency and failure-injection tests green.
+- **M5** (12-13, after everything else): a customer can ask about products and their orders; nothing can be changed through it.
 
 ## Security and practices
 - Secrets (`STRIPE_SECRET_KEY`, `STRIPE_WEBHOOK_SECRET`) only via `.env` (git-ignored); commit `.env.example`.

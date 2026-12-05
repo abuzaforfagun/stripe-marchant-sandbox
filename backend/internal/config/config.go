@@ -4,12 +4,15 @@ package config
 import (
 	"fmt"
 	"os"
+	"time"
 )
 
 type Config struct {
 	DatabaseURL   string
 	Port          string
 	AllowedOrigin string
+	// IdempotencyLockTimeout is how long an unfinished idempotency claim is respected.
+	IdempotencyLockTimeout time.Duration
 }
 
 // Load reads configuration from environment variables and fails fast
@@ -26,6 +29,11 @@ func Load() (Config, error) {
 	if cfg.AllowedOrigin == "" {
 		return Config{}, fmt.Errorf("ALLOWED_ORIGIN is required")
 	}
+	d, err := time.ParseDuration(getenv("IDEMPOTENCY_LOCK_TIMEOUT", "60s"))
+	if err != nil || d <= 0 {
+		return Config{}, fmt.Errorf("IDEMPOTENCY_LOCK_TIMEOUT must be a positive duration like 60s")
+	}
+	cfg.IdempotencyLockTimeout = d
 	return cfg, nil
 }
 

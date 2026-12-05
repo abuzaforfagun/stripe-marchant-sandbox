@@ -12,12 +12,18 @@ import (
 	"github.com/google/uuid"
 )
 
-// Pinger is satisfied by *pgxpool.Pool.
+// Pinger is satisfied by *sql.DB.
 type Pinger interface {
-	Ping(ctx context.Context) error
+	PingContext(ctx context.Context) error
 }
 
-func NewRouter(db Pinger, allowedOrigin string, log *slog.Logger) *gin.Engine {
+type Deps struct {
+	Products Products
+	Orders   Orders
+	Idem     Idempotent
+}
+
+func NewRouter(db Pinger, allowedOrigin string, log *slog.Logger, deps Deps) *gin.Engine {
 	gin.SetMode(gin.ReleaseMode)
 	r := gin.New()
 	r.Use(requestID(), accessLog(log), recoverer(log))
@@ -34,12 +40,14 @@ func NewRouter(db Pinger, allowedOrigin string, log *slog.Logger) *gin.Engine {
 	r.GET("/readyz", func(c *gin.Context) {
 		ctx, cancel := context.WithTimeout(c.Request.Context(), 2*time.Second)
 		defer cancel()
-		if err := db.Ping(ctx); err != nil {
+		if err := db.PingContext(ctx); err != nil {
 			c.JSON(http.StatusServiceUnavailable, gin.H{"status": "unavailable"})
 			return
 		}
 		c.JSON(http.StatusOK, gin.H{"status": "ready"})
 	})
+	registerProductRoutes(r, deps, log)
+	registerOrderRoutes(r, deps, log)
 	return r
 }
 
@@ -71,6 +79,6 @@ func accessLog(log *slog.Logger) gin.HandlerFunc {
 func recoverer(log *slog.Logger) gin.HandlerFunc {
 	return gin.CustomRecovery(func(c *gin.Context, err any) {
 		log.Error("panic", "request_id", c.GetString("request_id"), "error", err)
-		c.AbortWithStatusJSON(http.StatusInternalServerError, gin.H{"title": "internal server error"})
+		writeProblem(c, http.StatusInternalServerError, "")
 	})
 }

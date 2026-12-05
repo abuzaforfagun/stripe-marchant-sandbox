@@ -5,7 +5,7 @@ Goal: learn the Stripe payment lifecycle end to end by building a small Go servi
 ## Stack
 - Go (1.26, the version the dependencies require), `gin` (`github.com/gin-gonic/gin`), `log/slog`
 - `stripe-go` official SDK (introduced in feature 05; features 01-04 have no Stripe dependency)
-- PostgreSQL 16 via `pgx/v5` (pgxpool), migrations with `golang-migrate`
+- PostgreSQL 16 via `database/sql` + `lib/pq`, migrations with `golang-migrate`
 - Docker Compose (repo root): `backend` + `frontend` + `db` (+ `stripe-cli` container for webhook forwarding, added in 05)
 - Frontend: separate React + TypeScript project (Vite) using `@stripe/react-stripe-js` and the Payment Element; see feature 11
 - Monorepo: `backend/` (Go API) and `frontend/` (React app) are independent projects with their own tooling

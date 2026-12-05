@@ -19,7 +19,7 @@ func TestSeedIsRepeatable(t *testing.T) {
 	}
 	count := func(q string) int {
 		var n int
-		if err := pool.QueryRow(ctx, q).Scan(&n); err != nil {
+		if err := pool.QueryRowContext(ctx, q).Scan(&n); err != nil {
 			t.Fatal(err)
 		}
 		return n
@@ -27,18 +27,18 @@ func TestSeedIsRepeatable(t *testing.T) {
 	// Leave a developer's own seeded database alone; remove the rows only if this test added them.
 	if count(seededCount) < 100 {
 		t.Cleanup(func() {
-			pool.Exec(context.Background(), `DELETE FROM products WHERE id IN
+			pool.ExecContext(context.Background(), `DELETE FROM products WHERE id IN
 				(SELECT md5('sandbox-product-' || n)::uuid FROM generate_series(1,100) n)`)
 		})
 	}
-	if _, err := pool.Exec(ctx, string(sql)); err != nil {
+	if _, err := pool.ExecContext(ctx, string(sql)); err != nil {
 		t.Fatalf("seed: %v", err)
 	}
 	if got := count(seededCount); got != 100 {
 		t.Fatalf("want 100 seeded products, got %d", got)
 	}
 	total := count(`SELECT count(*) FROM products`)
-	if _, err := pool.Exec(ctx, string(sql)); err != nil {
+	if _, err := pool.ExecContext(ctx, string(sql)); err != nil {
 		t.Fatalf("seed rerun: %v", err)
 	}
 	if after := count(`SELECT count(*) FROM products`); after != total {

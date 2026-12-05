@@ -35,3 +35,9 @@ Tests:
 
 ## Implementation notes
 Decided before building (see the design discussion in the feature 02 PR): the lock timeout is configurable and defaults to 60s; the handler receives its transaction from the middleware so the response save is atomic with the business writes.
+- Built with feature 03. `idempotency.Store.Do(ctx, scope, key, hash, handler)` runs the claim, handler and save. The handler gets a `*sql.Tx`; the saved response commits with the business writes.
+- A request whose lock was taken over cannot commit: the response save is conditional on the lock time it holds, and it returns `ErrLockLost` (mapped to `409`).
+- Reusing a key with a different request hash is `422` in every state, including while the first request is still running.
+- Replays return the stored `jsonb` text, so the first response and every replay are byte-identical (key order follows `jsonb`, not the handler's output).
+- Scope is `POST /orders:<customer_id>`. The cleanup loop runs hourly in `cmd/server` and deletes keys older than 24h. `IDEMPOTENCY_LOCK_TIMEOUT` (default `60s`) is in config and `.env.example`.
+- Tests: `internal/idempotency` covers every "Done when" item; `internal/http` covers the endpoint.

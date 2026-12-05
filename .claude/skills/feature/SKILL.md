@@ -46,6 +46,15 @@ Do not report the feature as done while any "Done when" item fails or was not ch
 
 Add or update an `## Implementation notes` section at the end of the feature's plan with anything that differs from the plan or that a later feature needs to know (decisions made, deviations, ports, follow-ups). Keep it short. If the change affects CLAUDE.md (new commands, architecture), update that too.
 
+**README check.** The README is for someone who just cloned the repo. Read all of `README.md` against the finished feature and update every section that is now wrong or missing something:
+- **Status** line and the **Roadmap** table: mark the feature `(done)`; update the milestone when one is complete.
+- **Quick start** and **Commands**: new `make` targets, setup steps or env vars a newcomer needs.
+- **Endpoints** table: new or changed routes, with the headers and rules a caller must know (e.g. `Idempotency-Key`).
+- **How it is built**: new binaries, packages under `internal/`, top-level folders.
+- **Safety rules**: only if an invariant changed.
+
+Describe what exists now, not plans. Keep the README's plain, short style; details belong in the plan's implementation notes. If nothing needs to change, say so in the summary to the user.
+
 ## 5. Commit
 
 Show the user a summary and ask before committing. Then use the `commit` skill. Plan updates may go in the same commit as the code they describe.
@@ -54,9 +63,10 @@ Show the user a summary and ask before committing. Then use the `commit` skill. 
 
 When the user says "ship the feature" (or "ship it", "commit, push and open a PR"), that is the go-ahead for the whole sequence below; do not ask again between steps. Stop at the first failure and report it.
 
-1. **Test.** Run the `test-runner` agent (or at least `go vet ./...` and `go test ./...` with `TEST_DATABASE_URL` set). Do not continue unless it is green. If `-race` is unavailable (no cgo), say so.
-2. **Branch.** If on `main`, create `feature/NN-short-name` (matching the plan file name, e.g. `feature/03-orders-api`). If already on a feature branch, stay on it.
-3. **Commit.** Use the `commit` skill: short plain message, no Claude attribution, never stage `.env`. Split unrelated changes into separate commits.
-4. **Push.** `git push -u origin <branch>`. Never force-push.
-5. **Pull request.** `gh pr create --base main` with a short title (same style as commit messages) and a body of 2-4 bullets: what changed, why, how it was verified. No Claude attribution or "Generated with" line. Return the PR URL.
-6. Never merge the PR.
+1. **Record.** If step 4 has not run for this change, run it now, including the README check.
+2. **Test.** Run the `test-runner` agent (or at least `go vet ./...` and `go test ./...` with `TEST_DATABASE_URL` set). Do not continue unless it is green. If `-race` is unavailable (no cgo), say so.
+3. **Branch.** If on `main`, create `feature/NN-short-name` (matching the plan file name, e.g. `feature/03-orders-api`). If already on a feature branch, stay on it.
+4. **Commit.** Use the `commit` skill: short plain message, no Claude attribution, never stage `.env`. Split unrelated changes into separate commits.
+5. **Push.** `git push -u origin <branch>`. Never force-push.
+6. **Pull request.** `gh pr create --base main` with a short title (same style as commit messages) and a body of 2-4 bullets: what changed, why, how it was verified. No Claude attribution or "Generated with" line. Return the PR URL.
+7. Never merge the PR.

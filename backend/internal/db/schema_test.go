@@ -2,19 +2,19 @@ package db_test
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"os"
 	"testing"
 
-	"github.com/jackc/pgx/v5/pgconn"
-	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/lib/pq"
 
 	"github.com/abuzaforfagun/stripe-marchant-sandbox/internal/db"
 )
 
 // testPool connects to a migrated Postgres given by TEST_DATABASE_URL.
 // Tests skip when it is unset so `go test ./...` works without a database.
-func testPool(t *testing.T) *pgxpool.Pool {
+func testPool(t *testing.T) *sql.DB {
 	t.Helper()
 	url := os.Getenv("TEST_DATABASE_URL")
 	if url == "" {
@@ -24,48 +24,48 @@ func testPool(t *testing.T) *pgxpool.Pool {
 	if err := db.Migrate(url); err != nil {
 		t.Fatalf("migrate: %v", err)
 	}
-	pool, err := db.NewPool(ctx, url)
+	pool, err := db.Open(ctx, url)
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(pool.Close)
+	t.Cleanup(func() { pool.Close() })
 	return pool
 }
 
 // wantConstraint asserts err is a Postgres error naming the given constraint.
 func wantConstraint(t *testing.T, err error, name string) {
 	t.Helper()
-	var pgErr *pgconn.PgError
+	var pgErr *pq.Error
 	if !errors.As(err, &pgErr) {
 		t.Fatalf("want constraint %s violation, got %v", name, err)
 	}
-	if pgErr.ConstraintName != name {
-		t.Fatalf("want constraint %s, got %s (%s)", name, pgErr.ConstraintName, pgErr.Message)
+	if pgErr.Constraint != name {
+		t.Fatalf("want constraint %s, got %s (%s)", name, pgErr.Constraint, pgErr.Message)
 	}
 }
 
-func newProduct(t *testing.T, pool *pgxpool.Pool, price int64, cur string) string {
+func newProduct(t *testing.T, pool *sql.DB, price int64, cur string) string {
 	t.Helper()
 	var id string
-	err := pool.QueryRow(context.Background(),
+	err := pool.QueryRowContext(context.Background(),
 		`INSERT INTO products (name, price_amount, currency) VALUES ('p', $1, $2) RETURNING id`, price, cur).Scan(&id)
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { pool.Exec(context.Background(), `DELETE FROM products WHERE id = $1`, id) })
+	t.Cleanup(func() { pool.ExecContext(context.Background(), `DELETE FROM products WHERE id = $1`, id) })
 	return id
 }
 
-func newOrder(t *testing.T, pool *pgxpool.Pool, cur string) string {
+func newOrder(t *testing.T, pool *sql.DB, cur string) string {
 	t.Helper()
 	var id string
-	err := pool.QueryRow(context.Background(),
+	err := pool.QueryRowContext(context.Background(),
 		`INSERT INTO orders (customer_id, total_amount, currency) VALUES ('c1', 0, $1) RETURNING id`, cur).Scan(&id)
 	if err != nil {
 		t.Fatal(err)
 	}
 	// Deleting the order cascades to its items, so it must go before its products.
-	t.Cleanup(func() { pool.Exec(context.Background(), `DELETE FROM orders WHERE id = $1`, id) })
+	t.Cleanup(func() { pool.ExecContext(context.Background(), `DELETE FROM orders WHERE id = $1`, id) })
 	return id
 }
 
@@ -84,7 +84,7 @@ func TestProductConstraints(t *testing.T) {
 		{"digit currency", 100, "U5D", "ck_products_currency_iso"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			_, err := pool.Exec(ctx,
+			_, err := pool.ExecContext(ctx,
 				`INSERT INTO products (name, price_amount, currency) VALUES ('x', $1, $2)`, tc.price, tc.cur)
 			wantConstraint(t, err, tc.want)
 		})
@@ -95,16 +95,16 @@ func TestOrderConstraints(t *testing.T) {
 	pool := testPool(t)
 	ctx := context.Background()
 
-	_, err := pool.Exec(ctx, `INSERT INTO orders (customer_id, total_amount, currency) VALUES ('c', -1, 'USD')`)
+	_, err := pool.ExecContext(ctx, `INSERT INTO orders (customer_id, total_amount, currency) VALUES ('c', -1, 'USD')`)
 	wantConstraint(t, err, "ck_orders_total_nonneg")
 
-	_, err = pool.Exec(ctx, `INSERT INTO orders (customer_id, status, total_amount, currency) VALUES ('c', 'bogus', 0, 'USD')`)
+	_, err = pool.ExecContext(ctx, `INSERT INTO orders (customer_id, status, total_amount, currency) VALUES ('c', 'bogus', 0, 'USD')`)
 	wantConstraint(t, err, "ck_orders_status")
 
 	// paid without paid_at, and paid_at without paid status, are both rejected.
-	_, err = pool.Exec(ctx, `INSERT INTO orders (customer_id, status, total_amount, currency) VALUES ('c', 'paid', 0, 'USD')`)
+	_, err = pool.ExecContext(ctx, `INSERT INTO orders (customer_id, status, total_amount, currency) VALUES ('c', 'paid', 0, 'USD')`)
 	wantConstraint(t, err, "ck_orders_paid_at_matches_status")
-	_, err = pool.Exec(ctx, `INSERT INTO orders (customer_id, total_amount, currency, paid_at) VALUES ('c', 0, 'USD', now())`)
+	_, err = pool.ExecContext(ctx, `INSERT INTO orders (customer_id, total_amount, currency, paid_at) VALUES ('c', 0, 'USD', now())`)
 	wantConstraint(t, err, "ck_orders_paid_at_matches_status")
 }
 
@@ -113,7 +113,7 @@ func TestOrderUpdatedAtTrigger(t *testing.T) {
 	ctx := context.Background()
 	id := newOrder(t, pool, "USD")
 	var advanced bool
-	err := pool.QueryRow(ctx, `
+	err := pool.QueryRowContext(ctx, `
 		WITH u AS (UPDATE orders SET status = 'awaiting_payment', version = version + 1
 		           WHERE id = $1 RETURNING updated_at, created_at)
 		SELECT updated_at > created_at FROM u`, id).Scan(&advanced)
@@ -132,7 +132,7 @@ func TestOrderItemConstraints(t *testing.T) {
 	ord := newOrder(t, pool, "USD")
 
 	insert := func(order, product string, qty, unit int64, cur string) error {
-		_, err := pool.Exec(ctx,
+		_, err := pool.ExecContext(ctx,
 			`INSERT INTO order_items (order_id, product_id, quantity, unit_amount, currency) VALUES ($1,$2,$3,$4,$5)`,
 			order, product, qty, unit, cur)
 		return err
@@ -157,34 +157,34 @@ func TestOrderItemConstraints(t *testing.T) {
 func TestIdempotencyKeyConstraints(t *testing.T) {
 	pool := testPool(t)
 	ctx := context.Background()
-	if _, err := pool.Exec(ctx, `DELETE FROM idempotency_keys WHERE scope = 'test-scope'`); err != nil {
+	if _, err := pool.ExecContext(ctx, `DELETE FROM idempotency_keys WHERE scope = 'test-scope'`); err != nil {
 		t.Fatal(err)
 	}
 	ins := `INSERT INTO idempotency_keys (scope, key, request_hash) VALUES ($1, $2, 'h')`
 
-	if _, err := pool.Exec(ctx, ins, "test-scope", "k1"); err != nil {
+	if _, err := pool.ExecContext(ctx, ins, "test-scope", "k1"); err != nil {
 		t.Fatal(err)
 	}
-	_, err := pool.Exec(ctx, ins, "test-scope", "k1")
+	_, err := pool.ExecContext(ctx, ins, "test-scope", "k1")
 	wantConstraint(t, err, "pk_idempotency_keys")
 
 	// Same key in another scope is fine.
-	if _, err := pool.Exec(ctx, ins, "test-scope-2", "k1"); err != nil {
+	if _, err := pool.ExecContext(ctx, ins, "test-scope-2", "k1"); err != nil {
 		t.Fatalf("same key in other scope rejected: %v", err)
 	}
 	t.Cleanup(func() {
-		pool.Exec(ctx, `DELETE FROM idempotency_keys WHERE scope IN ('test-scope','test-scope-2')`)
+		pool.ExecContext(ctx, `DELETE FROM idempotency_keys WHERE scope IN ('test-scope','test-scope-2')`)
 	})
 
-	_, err = pool.Exec(ctx, ins, "test-scope", "")
+	_, err = pool.ExecContext(ctx, ins, "test-scope", "")
 	wantConstraint(t, err, "ck_idempotency_key_not_blank")
 
 	// Response code and body must be saved together.
-	_, err = pool.Exec(ctx, `UPDATE idempotency_keys SET response_code = 201 WHERE scope='test-scope' AND key='k1'`)
+	_, err = pool.ExecContext(ctx, `UPDATE idempotency_keys SET response_code = 201 WHERE scope='test-scope' AND key='k1'`)
 	wantConstraint(t, err, "ck_idempotency_response_complete")
-	_, err = pool.Exec(ctx, `UPDATE idempotency_keys SET response_code = 99, response_body = '{}' WHERE scope='test-scope' AND key='k1'`)
+	_, err = pool.ExecContext(ctx, `UPDATE idempotency_keys SET response_code = 99, response_body = '{}' WHERE scope='test-scope' AND key='k1'`)
 	wantConstraint(t, err, "ck_idempotency_response_code_http")
-	if _, err := pool.Exec(ctx, `UPDATE idempotency_keys SET response_code = 201, response_body = '{"ok":true}' WHERE scope='test-scope' AND key='k1'`); err != nil {
+	if _, err := pool.ExecContext(ctx, `UPDATE idempotency_keys SET response_code = 201, response_body = '{"ok":true}' WHERE scope='test-scope' AND key='k1'`); err != nil {
 		t.Fatal(err)
 	}
 }

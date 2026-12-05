@@ -13,6 +13,9 @@ import (
 	"github.com/abuzaforfagun/stripe-marchant-sandbox/internal/config"
 	"github.com/abuzaforfagun/stripe-marchant-sandbox/internal/db"
 	apihttp "github.com/abuzaforfagun/stripe-marchant-sandbox/internal/http"
+	"github.com/abuzaforfagun/stripe-marchant-sandbox/internal/idempotency"
+	"github.com/abuzaforfagun/stripe-marchant-sandbox/internal/orders"
+	"github.com/abuzaforfagun/stripe-marchant-sandbox/internal/products"
 )
 
 func main() {
@@ -31,15 +34,25 @@ func run(log *slog.Logger) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	pool, err := db.NewPool(ctx, cfg.DatabaseURL)
+	pool, err := db.Open(ctx, cfg.DatabaseURL)
 	if err != nil {
 		return err
 	}
 	defer pool.Close()
 
+	idem := idempotency.NewStore(pool, cfg.IdempotencyLockTimeout)
+	go idem.RunCleanup(ctx, time.Hour, 24*time.Hour, func(err error) { log.Error("idempotency cleanup", "error", err) })
+
+	productsRepo := products.NewRepo(pool)
+	deps := apihttp.Deps{
+		Products: productsRepo,
+		Orders:   orders.NewRepo(pool, productsRepo),
+		Idem:     idem,
+	}
+
 	srv := &http.Server{
 		Addr:              ":" + cfg.Port,
-		Handler:           apihttp.NewRouter(pool, cfg.AllowedOrigin, log),
+		Handler:           apihttp.NewRouter(pool, cfg.AllowedOrigin, log, deps),
 		ReadHeaderTimeout: 5 * time.Second,
 	}
 	errCh := make(chan error, 1)

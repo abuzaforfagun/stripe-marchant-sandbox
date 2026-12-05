@@ -49,3 +49,14 @@ Add or update an `## Implementation notes` section at the end of the feature's p
 ## 5. Commit
 
 Show the user a summary and ask before committing. Then use the `commit` skill. Plan updates may go in the same commit as the code they describe.
+
+## 6. Ship
+
+When the user says "ship the feature" (or "ship it", "commit, push and open a PR"), that is the go-ahead for the whole sequence below; do not ask again between steps. Stop at the first failure and report it.
+
+1. **Test.** Run the `test-runner` agent (or at least `go vet ./...` and `go test ./...` with `TEST_DATABASE_URL` set). Do not continue unless it is green. If `-race` is unavailable (no cgo), say so.
+2. **Branch.** If on `main`, create `feature/NN-short-name` (matching the plan file name, e.g. `feature/03-orders-api`). If already on a feature branch, stay on it.
+3. **Commit.** Use the `commit` skill: short plain message, no Claude attribution, never stage `.env`. Split unrelated changes into separate commits.
+4. **Push.** `git push -u origin <branch>`. Never force-push.
+5. **Pull request.** `gh pr create --base main` with a short title (same style as commit messages) and a body of 2-4 bullets: what changed, why, how it was verified. No Claude attribution or "Generated with" line. Return the PR URL.
+6. Never merge the PR.

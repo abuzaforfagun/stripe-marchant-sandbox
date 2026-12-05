@@ -56,3 +56,5 @@ Inside Compose, the `stripe-cli` service (added in feature 05/06) forwards to `b
 ## Testing
 
 Mock the Stripe client in Go tests (record idempotency keys, inject "succeeded but response lost"). Build webhook test payloads and sign them with the test secret to exercise the real signature check. See the `testing` skill.
+
+Before committing any change that calls Stripe or handles webhooks, run the `payment-safety-reviewer` agent on it and fix `critical`/`high` findings.

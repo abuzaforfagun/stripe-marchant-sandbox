@@ -66,3 +66,5 @@ docker compose run --rm migrate                # up again: up → down → up mu
 If a run fails and leaves the database dirty, fix the SQL, then reset the local DB (`docker compose down -v` drops the volume) rather than hand-editing `schema_migrations`.
 
 Constraint behaviour (rejected negative amounts, duplicate keys, a second live payment) should be covered by integration tests against real Postgres, not only by reading the SQL.
+
+Before committing a new or changed migration, run the `migration-reviewer` agent on it and fix what it flags.

@@ -36,6 +36,8 @@ cd backend && go test -tags integration -race ./internal/orders -run TestCreateO
 
 Always use `-race` for concurrency tests. Add a `make test-integration` target when the first integration test lands.
 
+For a full check (vet, all tests with `-race`, `make up` + `/readyz`), use the `test-runner` agent so the logs stay out of the main session. Run single tests directly while iterating.
+
 ## Patterns
 
 - **Table-driven** tests with `t.Run(tc.name, ...)` for validation and state-transition rules.

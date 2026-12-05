@@ -26,7 +26,8 @@ type Gateway struct {
 	// FailCreate, when set, makes every create fail without creating anything.
 	FailCreate error
 	// Delay is added to every create, to widen race windows in concurrency tests.
-	Delay time.Duration
+	Delay   time.Duration
+	failGet error
 }
 
 func New() *Gateway {
@@ -69,11 +70,39 @@ func (g *Gateway) CreatePaymentIntent(_ context.Context, in payments.CreateInten
 func (g *Gateway) GetPaymentIntent(_ context.Context, id string) (payments.Intent, error) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	if g.failGet != nil {
+		return payments.Intent{}, g.failGet
+	}
 	it, ok := g.byID[id]
 	if !ok {
 		return payments.Intent{}, fmt.Errorf("%w: no such payment intent %s", payments.ErrGateway, id)
 	}
 	return it, nil
+}
+
+// SetStatus changes a PaymentIntent at "Stripe", as a customer confirming or Stripe declining
+// would. lastError is the last_payment_error message ("" for none).
+func (g *Gateway) SetStatus(id, status, lastError string) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	it, ok := g.byID[id]
+	if !ok {
+		panic("paymentstest: no such payment intent " + id)
+	}
+	it.Status, it.LastError = status, lastError
+	g.byID[id] = it
+	for k, v := range g.byKey {
+		if v.ID == id {
+			g.byKey[k] = it
+		}
+	}
+}
+
+// SetFailGet makes every retrieve fail with err until it is called with nil.
+func (g *Gateway) SetFailGet(err error) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.failGet = err
 }
 
 // Created is the number of distinct PaymentIntents that exist at "Stripe".

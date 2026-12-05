@@ -21,6 +21,7 @@ import (
 	"github.com/abuzaforfagun/stripe-marchant-sandbox/internal/payments/paymentstest"
 	"github.com/abuzaforfagun/stripe-marchant-sandbox/internal/products"
 	"github.com/abuzaforfagun/stripe-marchant-sandbox/internal/testdb"
+	"github.com/abuzaforfagun/stripe-marchant-sandbox/internal/webhooks"
 )
 
 // Shared setup for the HTTP tests: a real router over a migrated test database.
@@ -29,7 +30,10 @@ type pinger struct{}
 
 func (pinger) PingContext(context.Context) error { return nil }
 
-const testPublishableKey = "pk_test_fake"
+const (
+	testPublishableKey = "pk_test_fake"
+	testWebhookSecret  = "whsec_test_fake"
+)
 
 // env is a real router over a migrated test database, with a fake Stripe gateway.
 type env struct {
@@ -62,11 +66,13 @@ func newEnv(t *testing.T) *env {
 	productsRepo := products.NewRepo(pool)
 	ordersRepo := orders.NewRepo(pool, productsRepo)
 	gw := paymentstest.New()
+	paymentsSvc := payments.NewService(pool, ordersRepo, gw)
 	r := apihttp.NewRouter(pinger{}, "http://localhost", slog.New(slog.NewTextHandler(io.Discard, nil)),
 		apihttp.Deps{
 			Products:             productsRepo,
 			Orders:               ordersRepo,
-			Payments:             payments.NewService(pool, ordersRepo, gw),
+			Payments:             paymentsSvc,
+			Webhooks:             webhooks.NewProcessor(pool, testWebhookSecret, paymentsSvc),
 			Idem:                 idempotency.NewStore(pool, time.Minute),
 			StripePublishableKey: testPublishableKey,
 		})

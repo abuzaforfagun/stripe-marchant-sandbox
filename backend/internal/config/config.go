@@ -17,6 +17,8 @@ type Config struct {
 	// Stripe test-mode keys. Live keys are refused.
 	StripeSecretKey      string
 	StripePublishableKey string
+	// StripeWebhookSecret (whsec_...) verifies the Stripe-Signature header on webhooks.
+	StripeWebhookSecret string
 }
 
 // Load reads configuration from environment variables and fails fast
@@ -29,6 +31,7 @@ func Load() (Config, error) {
 
 		StripeSecretKey:      os.Getenv("STRIPE_SECRET_KEY"),
 		StripePublishableKey: os.Getenv("STRIPE_PUBLISHABLE_KEY"),
+		StripeWebhookSecret:  os.Getenv("STRIPE_WEBHOOK_SECRET"),
 	}
 	if cfg.DatabaseURL == "" {
 		return Config{}, fmt.Errorf("DATABASE_URL is required")
@@ -47,6 +50,9 @@ func Load() (Config, error) {
 	}
 	if !strings.HasPrefix(cfg.StripePublishableKey, "pk_test_") {
 		return Config{}, fmt.Errorf("STRIPE_PUBLISHABLE_KEY is required and must be a test-mode key (pk_test_)")
+	}
+	if !strings.HasPrefix(cfg.StripeWebhookSecret, "whsec_") {
+		return Config{}, fmt.Errorf("STRIPE_WEBHOOK_SECRET is required (whsec_...; printed by `stripe listen`)")
 	}
 	return cfg, nil
 }

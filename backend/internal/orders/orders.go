@@ -202,8 +202,28 @@ func (r *Repo) MarkAwaitingPayment(ctx context.Context, q db.DBTX, id string) er
 	return nil
 }
 
-// Get returns an order with its items. The payment status is derived from the order; feature 06
-// derives it from the payments table once webhooks update payment state.
+// MarkPaid moves an awaiting_payment order to paid. The update is conditional, so a replayed or
+// concurrent success cannot pay an order twice; it fails unless the order was awaiting payment.
+// Callers decide beforehand, under the order lock, whether the order should be paid.
+func (r *Repo) MarkPaid(ctx context.Context, q db.DBTX, id string) error {
+	res, err := q.ExecContext(ctx,
+		`UPDATE orders SET status = 'paid', paid_at = now(), version = version + 1
+		 WHERE id = $1::uuid AND status = 'awaiting_payment'`, id)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n != 1 {
+		return fmt.Errorf("order %s is no longer awaiting payment", id)
+	}
+	return nil
+}
+
+// Get returns an order with its items. The payment status is derived from the order, which the
+// payment webhook (feature 06) moves to paid.
 func (r *Repo) Get(ctx context.Context, id string) (Order, error) {
 	var o Order
 	err := r.pool.QueryRowContext(ctx,

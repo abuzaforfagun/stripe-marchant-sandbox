@@ -1,0 +1,151 @@
+// Package webhooks receives Stripe webhook events (plans/06): it verifies the signature on the
+// raw body, deduplicates by Stripe event id and processes each event in one transaction.
+// Webhooks, not client redirects, are the source of truth for payment state.
+package webhooks
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"strings"
+
+	"github.com/stripe/stripe-go/v87"
+	"github.com/stripe/stripe-go/v87/webhook"
+
+	"github.com/abuzaforfagun/stripe-marchant-sandbox/internal/db"
+	"github.com/abuzaforfagun/stripe-marchant-sandbox/internal/payments"
+)
+
+// ErrInvalidSignature: the body is not a genuine, recent Stripe event. Nothing was stored.
+var ErrInvalidSignature = errors.New("invalid Stripe webhook signature")
+
+// Event statuses, as stored in stripe_events.status.
+const (
+	StatusProcessed = "processed"
+	StatusIgnored   = "ignored"
+	StatusFlagged   = "flagged"
+)
+
+// paymentIntentEvents are the PaymentIntent events we act on. Each one only tells us that the
+// PaymentIntent changed; payments.Sync fetches its current state from Stripe.
+var paymentIntentEvents = map[string]bool{
+	"payment_intent.succeeded":       true,
+	"payment_intent.payment_failed":  true,
+	"payment_intent.processing":      true,
+	"payment_intent.requires_action": true,
+	"payment_intent.canceled":        true,
+}
+
+// Payments is the payment domain as webhooks need it.
+type Payments interface {
+	Sync(ctx context.Context, tx db.DBTX, piID string) (payments.SyncResult, error)
+}
+
+// Result describes a handled event, for logging.
+type Result struct {
+	EventID   string
+	Type      string
+	Duplicate bool   // already received earlier; nothing was done
+	Status    string // stored status, empty for a duplicate
+	Detail    string // why the event was flagged
+}
+
+type Processor struct {
+	pool     *sql.DB
+	secret   string
+	payments Payments
+}
+
+func NewProcessor(pool *sql.DB, secret string, p Payments) *Processor {
+	return &Processor{pool: pool, secret: secret, payments: p}
+}
+
+// Handle verifies and processes one webhook delivery. payload must be the raw request body.
+// A returned error other than ErrInvalidSignature means the transaction was rolled back and
+// nothing was stored, so the caller should answer 5xx and let Stripe retry.
+func (p *Processor) Handle(ctx context.Context, payload []byte, signature string) (Result, error) {
+	// Checks the HMAC and the timestamp tolerance (5 min) before anything is parsed. The API
+	// version check is skipped: we read only the event id, type and object id, and fetch the
+	// object itself from Stripe, so an account default version that differs from stripe-go's
+	// must not reject every event.
+	ev, err := webhook.ConstructEventWithOptions(payload, signature, p.secret,
+		webhook.ConstructEventOptions{IgnoreAPIVersionMismatch: true})
+	if err != nil {
+		return Result{}, fmt.Errorf("%w: %v", ErrInvalidSignature, err)
+	}
+	res := Result{EventID: ev.ID, Type: string(ev.Type)}
+
+	tx, err := p.pool.BeginTx(ctx, nil)
+	if err != nil {
+		return res, err
+	}
+	defer tx.Rollback()
+	// Bounded lock waits: a delivery queued behind a slow one for the same order fails fast
+	// with a 500, and Stripe retries it later, instead of holding a connection.
+	if _, err := tx.ExecContext(ctx, `SET LOCAL lock_timeout = '5s'`); err != nil {
+		return res, err
+	}
+
+	// The primary key is the dedupe guard. A concurrent delivery of the same event waits here
+	// until this transaction ends, then sees the conflict (or inserts, if this one rolled back).
+	// An event id is processed once, ever. To run a flagged event again after fixing the data,
+	// delete its row and resend it (`stripe events resend <evt>`).
+	// Never stored: the client secret, billing details (PII) and payment method details.
+	ins, err := tx.ExecContext(ctx,
+		`INSERT INTO stripe_events (id, type, payload)
+		 VALUES ($1, $2, $3::jsonb #- '{data,object,client_secret}'
+		                           #- '{data,object,billing_details}'
+		                           #- '{data,object,payment_method_details}')
+		 ON CONFLICT (id) DO NOTHING`, ev.ID, string(ev.Type), string(payload))
+	if err != nil {
+		return res, err
+	}
+	if n, err := ins.RowsAffected(); err != nil {
+		return res, err
+	} else if n == 0 {
+		res.Duplicate = true
+		return res, nil
+	}
+
+	res.Status, res.Detail, err = p.dispatch(ctx, tx, ev)
+	if err != nil {
+		return res, err
+	}
+	var detail sql.NullString
+	if res.Status == StatusFlagged {
+		detail = sql.NullString{String: res.Detail, Valid: true}
+	}
+	if _, err := tx.ExecContext(ctx,
+		`UPDATE stripe_events SET status = $2, error = $3, processed_at = now() WHERE id = $1 AND status = 'received'`,
+		ev.ID, res.Status, detail); err != nil {
+		return res, err
+	}
+	return res, tx.Commit()
+}
+
+func (p *Processor) dispatch(ctx context.Context, tx *sql.Tx, ev stripe.Event) (status, detail string, err error) {
+	switch {
+	case paymentIntentEvents[string(ev.Type)]:
+		piID, _ := ev.Data.Object["id"].(string)
+		if !strings.HasPrefix(piID, "pi_") {
+			return StatusFlagged, fmt.Sprintf("event object id %q is not a PaymentIntent", piID), nil
+		}
+		r, err := p.payments.Sync(ctx, tx, piID)
+		if err != nil {
+			return "", "", err
+		}
+		switch r.Outcome {
+		case payments.SyncOK:
+			return StatusProcessed, "", nil
+		case payments.SyncUnknownPayment:
+			return StatusIgnored, "", nil
+		default:
+			return StatusFlagged, r.Detail, nil
+		}
+	default:
+		// Stored for audit only. charge.refunded and charge.dispute.created are handled from
+		// feature 08.
+		return StatusIgnored, "", nil
+	}
+}

@@ -2,7 +2,7 @@
 
 A learning project for the Stripe payment lifecycle, built as a Go API (a React app comes later). Correctness comes first: money is stored safely, and a double charge or double fulfilment must be impossible.
 
-> **Status:** milestone M1 is done (features 01-04), and feature 05 adds Stripe PaymentIntents: `POST /orders/:id/pay`. Webhooks (06) are next; until then, payment state in our database is not updated after the PaymentIntent is created.
+> **Status:** milestone M1 is done (features 01-04). Feature 05 adds Stripe PaymentIntents (`POST /orders/:id/pay`) and feature 06 adds Stripe webhooks (`POST /webhooks/stripe`), which mark orders paid. Ledger and fulfilment (07) are next.
 
 ## What it will do
 
@@ -17,6 +17,8 @@ You need Docker with Compose, `make`, and a Stripe account in test mode.
 ```sh
 cp .env.example .env     # first time only; .env is git-ignored
                          # then set STRIPE_SECRET_KEY (sk_test_...) and STRIPE_PUBLISHABLE_KEY (pk_test_...)
+docker compose --profile dev run --rm --no-deps stripe-cli listen --print-secret
+                         # copy the whsec_... into .env as STRIPE_WEBHOOK_SECRET
 make up                  # builds and starts db, migrate, backend
 make seed                # loads 100 sample products (safe to rerun)
 curl localhost:8081/readyz
@@ -32,6 +34,7 @@ The API listens on **http://localhost:8081** (set `BACKEND_PORT` to change it). 
 | `POST /orders` | Create an order; needs an `Idempotency-Key` header (a UUID) |
 | `GET /orders/:id` | Get one order with its items |
 | `POST /orders/:id/pay` | Start or resume payment; needs an `Idempotency-Key` header. Returns `{client_secret, publishable_key}` |
+| `POST /webhooks/stripe` | Stripe events; called by Stripe, needs a valid `Stripe-Signature` header |
 
 `POST /orders` takes product IDs and quantities; prices and totals come from the database. Sending the same `Idempotency-Key` again returns the first response unchanged; reusing it with a different body is a `422`, and a retry while the first request is still running is a `409`. Errors are RFC 7807 problem JSON.
 
@@ -41,7 +44,9 @@ The API listens on **http://localhost:8081** (set `BACKEND_PORT` to change it). 
 stripe payment_intents confirm pi_... --payment-method pm_card_visa --return-url http://localhost:5173/return
 ```
 
-Stripe keys must be test-mode keys; the API refuses to start with live keys or without them.
+Stripe keys must be test-mode keys; the API refuses to start with live keys or without them (or without `STRIPE_WEBHOOK_SECRET`).
+
+`POST /webhooks/stripe` is how payment state changes. It checks the signature on the raw body (`400` if bad), stores each event once by its Stripe event id, and processes it in one transaction. For PaymentIntent events it fetches the PaymentIntent from Stripe and applies its current status, so replays and out-of-order events change nothing. On success the order becomes `paid`. A declined card leaves the PaymentIntent payable (the decline message is kept as `last_error`); only a canceled one lets `/pay` start a new attempt. Events that fail a safety check (for example an amount mismatch) are stored as `flagged` and change nothing. Locally, `docker compose --profile dev up -d stripe-cli` forwards Stripe's test webhooks to the API; after confirming a payment as above, `GET /orders/:id` shows it `paid`.
 
 ## Payment flow
 
@@ -59,7 +64,10 @@ Client                         API                                   Stripe
   |                              | fetch client secret --------------->|
   |<-- 200 {client_secret, ...} -|                                     |
   | confirmPayment (card goes straight to Stripe) -------------------->|
-  |                              |<---- webhook: succeeded (06) -------|  order -> paid
+  |                              |<---- webhook: succeeded ------------|
+  |                              | verify signature, store event once  |
+  |                              | lock order, fetch PaymentIntent --->|
+  |                              | payment succeeded, order -> paid    |
 ```
 
 Why it cannot charge twice:
@@ -69,8 +77,64 @@ Why it cannot charge twice:
 - **Retries get the same PaymentIntent:** the Stripe idempotency key is built from our own IDs, so a retry after a lost response gets the same object back.
 - **The client secret is never stored:** the idempotency record keeps only the PaymentIntent id, and every response fetches the secret from Stripe.
 - **Webhooks decide payment state,** not the client or its return page.
+- **Each webhook event is processed once:** the Stripe event id is a primary key, and the order is marked paid with a conditional update, so a replayed success cannot pay twice.
 
-Not built yet: webhooks (06) and the React checkout (11). Until 06, our `payments` row keeps its first status even after Stripe reports success. The full list of edge cases (replays, cancellations, declines, outages) is in [plans/05-payment-intents.md](plans/05-payment-intents.md#implementation-notes).
+Not built yet: ledger and fulfilment (07), refunds (08) and the React checkout (11). The edge cases are listed in [plans/05-payment-intents.md](plans/05-payment-intents.md#implementation-notes) and [plans/06-webhooks.md](plans/06-webhooks.md#implementation-notes).
+
+## Webhook flow
+
+What `POST /webhooks/stripe` does with one event. Everything between `BEGIN` and `COMMIT` is one transaction.
+
+```
+Stripe                         API                                   Postgres
+  | POST /webhooks/stripe        |                                     |
+  | (Stripe-Signature header)    |                                     |
+  |----------------------------->| read raw body (max 512 KiB)         |
+  |                              | verify signature + timestamp        |
+  |<---- 400 if bad -------------|   (nothing stored)                  |
+  |                              | BEGIN, lock_timeout 5s ------------>|
+  |                              | INSERT stripe_events (status        |
+  |                              |   received) ON CONFLICT DO NOTHING >| event id is the primary key
+  |<---- 200 if 0 rows ----------|   duplicate: done                   |
+  |                              |                                     |
+  |                              | payment_intent.* event?             |
+  |                              |   find payment by PI id ----------->| none: ignored
+  |                              |   lock order, then payment -------->| same lock order as /pay
+  |<---- GET PaymentIntent ------|   fetch current state from Stripe   |
+  |----- current status -------->|   (payload status is never used)    |
+  |                              |   amount/currency match payment     |
+  |                              |   and order? else: flagged          |
+  |                              |   payment already final? no-op      |
+  |                              |   UPDATE payment status ----------->| WHERE status NOT IN
+  |                              |                                     |   ('succeeded','canceled')
+  |                              |   succeeded? order -> paid -------->| WHERE status = 'awaiting_payment'
+  |                              | other types: ignored                |
+  |                              | UPDATE stripe_events status,        |
+  |                              |   processed_at -------------------->|
+  |                              | COMMIT ---------------------------->|
+  |<---- 200 --------------------|                                     |
+  |                              |                                     |
+  |   any error (DB, Stripe, lock timeout): ROLLBACK, no event row     |
+  |<---- 500: Stripe retries later, and the retry is not a duplicate --|
+```
+
+Each stored event ends in one status:
+
+| Status | Meaning |
+|---|---|
+| `processed` | Our payment now matches Stripe (also for replays and late events, which change nothing) |
+| `ignored` | Not ours (e.g. a PaymentIntent from `stripe trigger`) or a type we don't handle yet |
+| `flagged` | A safety check failed, such as an amount mismatch. Nothing changed; `error` says why |
+
+Why replays and out-of-order events are harmless:
+
+- **Each event id is processed once:** a second delivery hits the primary key and stops. Concurrent deliveries of the same event wait for the first transaction.
+- **Stripe's current state, not the payload:** the PaymentIntent is fetched while the order is locked, so the last event to commit has seen the newest state, and delivery order doesn't matter.
+- **Final means final:** a payment never leaves `succeeded` or `canceled`, so a late `processing` event cannot undo a success.
+- **The order is paid once:** `UPDATE orders ... WHERE status = 'awaiting_payment'` cannot match twice.
+- **A failure leaves no trace:** the event row is rolled back with everything else, so Stripe's retry runs it from the start.
+
+To rerun a flagged event after fixing the data, delete its row and resend it: `DELETE FROM stripe_events WHERE id = 'evt_...'`, then `stripe events resend evt_...`.
 
 ## Commands
 
@@ -86,7 +150,7 @@ Run from the repo root.
 | `make test-race` | Run the Go tests with the race detector (needs a C compiler such as gcc) |
 | `make lint` | Check `gofmt`, then run `go vet` |
 | `make hooks` | Enable the pre-commit hook (once per clone) |
-| `docker compose --profile dev up -d stripe-cli` | Forward Stripe test webhooks to the API (used from feature 06) |
+| `docker compose --profile dev up -d stripe-cli` | Forward Stripe test webhooks to the API |
 
 A single test: `cd backend && go test ./internal/http -run TestName -v`.
 
@@ -100,7 +164,7 @@ A single test: `cd backend && go test ./internal/http -run TestName -v`.
 backend/     Go API (module github.com/abuzaforfagun/stripe-marchant-sandbox)
   cmd/server   the API: gin, JSON logs, graceful shutdown
   cmd/migrate  applies migrations, then exits
-  internal/    config, db, http, products, orders, idempotency, payments
+  internal/    config, db, http, products, orders, idempotency, payments, webhooks
   migrations/  SQL migrations (the schema documentation)
   seed/        sample products for local development
 frontend/    React + Vite app (arrives in feature 11)
@@ -144,7 +208,7 @@ Features are built in order. See [plans/00-master-plan.md](plans/00-master-plan.
 | 03 | [Orders API](plans/03-orders-api.md) (done) |
 | 04 | [Idempotency](plans/04-idempotency.md) (done) |
 | 05 | [PaymentIntents](plans/05-payment-intents.md) (done) |
-| 06 | [Webhooks](plans/06-webhooks.md) |
+| 06 | [Webhooks](plans/06-webhooks.md) (done) |
 | 07 | [Ledger and fulfilment](plans/07-ledger-and-fulfilment.md) |
 | 08 | [Refunds and disputes](plans/08-refunds-and-disputes.md) |
 | 09 | [Reconciliation](plans/09-reconciliation.md) |

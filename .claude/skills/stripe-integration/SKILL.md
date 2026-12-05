@@ -7,7 +7,7 @@ description: How this repo integrates Stripe (stripe-go client, PaymentIntents, 
 
 **Stripe starts at feature 05.** Before that, add no Stripe SDK, keys or calls. Specs: `plans/05-payment-intents.md`, `06-webhooks.md`, `07-ledger-and-fulfilment.md`, `08-refunds-and-disputes.md`, `09-reconciliation.md`. For general Stripe guidance use the `stripe-best-practices` skill; for API details use `stripe-docs`.
 
-> **Status:** feature 05 is built to match this (see `plans/05-payment-intents.md` implementation notes): `stripe-go/v87`, `internal/payments` with a `Gateway` interface and `paymentstest` fake. Two rules added by 05: there is no `failed` payment status (a declined PI stays live; only `canceled` ends it), and never log or wrap a raw `*stripe.Error` (its JSON can embed the client secret).
+> **Status:** feature 05 is built to match this (see `plans/05-payment-intents.md` implementation notes): `stripe-go/v87`, `internal/payments` with a `Gateway` interface and `paymentstest` fake. Feature 06 is built too (`internal/webhooks`, `payments.Sync`; see `plans/06-webhooks.md` implementation notes). Two rules added by 05: there is no `failed` payment status (a declined PI stays live; only `canceled` ends it), and never log or wrap a raw `*stripe.Error` (its JSON can embed the client secret).
 
 ## Flow
 
@@ -45,7 +45,7 @@ PaymentIntents + Payment Element, confirmed on the client. **Webhooks are the so
 
 ```sh
 stripe login
-stripe listen --forward-to localhost:8081/webhooks/stripe   # API is on host port 8081, not 8080
+stripe listen --forward-to localhost:8081/webhooks/stripe --events payment_intent.succeeded,payment_intent.payment_failed,payment_intent.processing,payment_intent.requires_action,payment_intent.canceled   # host port 8081; newer CLIs require --events
 # copy the printed whsec_... into .env as STRIPE_WEBHOOK_SECRET, then: make up
 stripe trigger payment_intent.succeeded
 stripe events resend <evt_id>                                # test dedupe

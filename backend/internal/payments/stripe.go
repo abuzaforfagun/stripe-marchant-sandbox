@@ -54,7 +54,13 @@ func (g *StripeGateway) GetPaymentIntent(ctx context.Context, id string) (Intent
 }
 
 func toIntent(pi *stripe.PaymentIntent) Intent {
+	var lastErr string
+	if pi.LastPaymentError != nil {
+		// Only the message: the rest of the error embeds the payment method.
+		lastErr = pi.LastPaymentError.Msg
+	}
 	return Intent{
+		LastError:    lastErr,
 		ID:           pi.ID,
 		ClientSecret: pi.ClientSecret,
 		Status:       string(pi.Status),

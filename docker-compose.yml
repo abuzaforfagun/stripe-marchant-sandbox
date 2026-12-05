@@ -40,13 +40,17 @@ services:
       migrate:
         condition: service_completed_successfully
 
-  # Forwards Stripe test-mode webhooks to the API. Only starts with `--profile dev`;
-  # the /webhooks/stripe endpoint arrives in feature 06. Copy the whsec_... it prints
-  # into .env as STRIPE_WEBHOOK_SECRET.
+  # Forwards Stripe test-mode webhooks to POST /webhooks/stripe. Only starts with
+  # `--profile dev`. Copy the whsec_... it prints into .env as STRIPE_WEBHOOK_SECRET
+  # (the backend refuses to start without it).
   stripe-cli:
     image: stripe/stripe-cli:latest
     profiles: ["dev"]
-    command: listen --forward-to backend:8080/webhooks/stripe
+    # Newer CLI versions require an explicit event list; these are the types the API handles
+    # (charge.* from feature 08).
+    command: >-
+      listen --forward-to backend:8080/webhooks/stripe
+      --events payment_intent.succeeded,payment_intent.payment_failed,payment_intent.processing,payment_intent.requires_action,payment_intent.canceled,charge.refunded,charge.dispute.created
     environment:
       STRIPE_API_KEY: ${STRIPE_SECRET_KEY:-}
     depends_on:

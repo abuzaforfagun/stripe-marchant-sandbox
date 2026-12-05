@@ -228,3 +228,40 @@ func TestPaymentConstraints(t *testing.T) {
 		t.Fatalf("new attempt after a canceled one: %v", err)
 	}
 }
+
+func TestStripeEventConstraints(t *testing.T) {
+	pool := testPool(t)
+	ctx := context.Background()
+	t.Cleanup(func() { pool.ExecContext(ctx, `DELETE FROM stripe_events WHERE id LIKE 'evt_schematest%'`) })
+
+	insert := func(id, typ, status string, processed bool, errText any) error {
+		_, err := pool.ExecContext(ctx,
+			`INSERT INTO stripe_events (id, type, payload, status, processed_at, error)
+			 VALUES ($1, $2, '{}', $3, CASE WHEN $4 THEN now() END, $5)`, id, typ, status, processed, errText)
+		return err
+	}
+
+	if err := insert("evt_schematest1", "payment_intent.succeeded", "received", false, nil); err != nil {
+		t.Fatal(err)
+	}
+	// The primary key is the webhook dedupe guard.
+	wantConstraint(t, insert("evt_schematest1", "payment_intent.succeeded", "received", false, nil), "pk_stripe_events")
+	var n int64
+	res, err := pool.ExecContext(ctx, `INSERT INTO stripe_events (id, type, payload) VALUES ('evt_schematest1', 'x', '{}') ON CONFLICT (id) DO NOTHING`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n, _ = res.RowsAffected(); n != 0 {
+		t.Fatalf("duplicate insert with ON CONFLICT must affect 0 rows, got %d", n)
+	}
+
+	wantConstraint(t, insert("not-an-event", "x", "received", false, nil), "ck_stripe_events_id_format")
+	wantConstraint(t, insert("evt_schematest2", " ", "received", false, nil), "ck_stripe_events_type_not_blank")
+	wantConstraint(t, insert("evt_schematest2", "x", "failed", true, nil), "ck_stripe_events_status")
+	wantConstraint(t, insert("evt_schematest2", "x", "processed", false, nil), "ck_stripe_events_processed_at_matches_status")
+	wantConstraint(t, insert("evt_schematest2", "x", "received", true, nil), "ck_stripe_events_processed_at_matches_status")
+	wantConstraint(t, insert("evt_schematest2", "x", "processed", true, "boom"), "ck_stripe_events_error_only_when_flagged")
+	if err := insert("evt_schematest2", "x", "flagged", true, "amount mismatch"); err != nil {
+		t.Fatalf("flagged event with error: %v", err)
+	}
+}

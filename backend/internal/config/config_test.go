@@ -10,6 +10,7 @@ import (
 func TestLoadStripeKeysTestModeOnly(t *testing.T) {
 	t.Setenv("DATABASE_URL", "postgres://x")
 	t.Setenv("ALLOWED_ORIGIN", "http://localhost:5173")
+	t.Setenv("STRIPE_WEBHOOK_SECRET", "whsec_abc")
 	for _, tc := range []struct {
 		name, secret, publishable, wantErr string
 	}{
@@ -35,6 +36,35 @@ func TestLoadStripeKeysTestModeOnly(t *testing.T) {
 			}
 			if strings.Contains(err.Error(), tc.secret) && tc.secret != "" {
 				t.Fatal("error message must not echo the key")
+			}
+		})
+	}
+}
+
+func TestLoadRequiresWebhookSecret(t *testing.T) {
+	t.Setenv("DATABASE_URL", "postgres://x")
+	t.Setenv("ALLOWED_ORIGIN", "http://localhost:5173")
+	t.Setenv("STRIPE_SECRET_KEY", "sk_test_abc")
+	t.Setenv("STRIPE_PUBLISHABLE_KEY", "pk_test_abc")
+	for _, tc := range []struct{ name, secret, wantErr string }{
+		{"ok", "whsec_abc", ""},
+		{"missing", "", "STRIPE_WEBHOOK_SECRET"},
+		{"wrong kind", "sk_test_abc", "STRIPE_WEBHOOK_SECRET"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("STRIPE_WEBHOOK_SECRET", tc.secret)
+			cfg, err := config.Load()
+			if tc.wantErr == "" {
+				if err != nil || cfg.StripeWebhookSecret != tc.secret {
+					t.Fatalf("want secret loaded, got %v", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("want error about %s, got %v", tc.wantErr, err)
+			}
+			if tc.secret != "" && strings.Contains(err.Error(), tc.secret) {
+				t.Fatal("error message must not echo the secret")
 			}
 		})
 	}

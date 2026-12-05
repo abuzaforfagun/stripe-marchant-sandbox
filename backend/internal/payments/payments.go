@@ -1,6 +1,7 @@
-// Package payments starts Stripe PaymentIntents for orders (plans/05). Stripe sits behind the
-// Gateway interface so tests can use a fake. Payment state changes after creation come from
-// webhooks (feature 06), never from the client.
+// Package payments starts Stripe PaymentIntents for orders (plans/05) and syncs their state
+// from Stripe when a webhook arrives (plans/06, sync.go). Stripe sits behind the Gateway
+// interface so tests can use a fake. Payment state changes come from webhooks, never from the
+// client.
 package payments
 
 import (
@@ -28,6 +29,8 @@ type Intent struct {
 	Status       string
 	Amount       int64
 	Currency     string
+	// LastError is Stripe's last_payment_error message (no card data), empty when none.
+	LastError string
 }
 
 // CreateIntent describes a PaymentIntent to create. Amount and currency come from the order row.
@@ -55,6 +58,7 @@ func IdempotencyKey(orderID string, attempt int) string {
 type Orders interface {
 	LockForPayment(ctx context.Context, q db.DBTX, id string) (orders.Payable, error)
 	MarkAwaitingPayment(ctx context.Context, q db.DBTX, id string) error
+	MarkPaid(ctx context.Context, q db.DBTX, id string) error
 }
 
 // liveStatuses must match the predicate of uq_payments_one_live_per_order.

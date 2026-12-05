@@ -17,6 +17,7 @@ import (
 	"github.com/abuzaforfagun/stripe-marchant-sandbox/internal/orders"
 	"github.com/abuzaforfagun/stripe-marchant-sandbox/internal/payments"
 	"github.com/abuzaforfagun/stripe-marchant-sandbox/internal/products"
+	"github.com/abuzaforfagun/stripe-marchant-sandbox/internal/webhooks"
 )
 
 func main() {
@@ -47,11 +48,14 @@ func run(log *slog.Logger) error {
 	productsRepo := products.NewRepo(pool)
 	ordersRepo := orders.NewRepo(pool, productsRepo)
 	// Short Stripe timeout: /pay holds the order row lock while it calls Stripe.
+	// The webhook handler also holds the order lock while it fetches the PaymentIntent.
 	gateway := payments.NewStripeGateway(cfg.StripeSecretKey, 10*time.Second)
+	paymentsSvc := payments.NewService(pool, ordersRepo, gateway)
 	deps := apihttp.Deps{
 		Products:             productsRepo,
 		Orders:               ordersRepo,
-		Payments:             payments.NewService(pool, ordersRepo, gateway),
+		Payments:             paymentsSvc,
+		Webhooks:             webhooks.NewProcessor(pool, cfg.StripeWebhookSecret, paymentsSvc),
 		Idem:                 idem,
 		StripePublishableKey: cfg.StripePublishableKey,
 	}

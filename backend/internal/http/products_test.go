@@ -1,15 +1,24 @@
 package http_test
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"testing"
 
 	"github.com/abuzaforfagun/stripe-marchant-sandbox/internal/products"
+	"github.com/abuzaforfagun/stripe-marchant-sandbox/internal/testdb"
 )
 
 func TestListProducts(t *testing.T) {
 	srv, _, _ := newServer(t)
+	// newServer adds one product; add a second so limit=2 does not depend on seeded data.
+	pool := testdb.Pool(t)
+	var pid string
+	if err := pool.QueryRowContext(context.Background(), `INSERT INTO products (name, price_amount, currency) VALUES ('http-test-2', 500, 'USD') RETURNING id::text`).Scan(&pid); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { pool.ExecContext(context.Background(), `DELETE FROM products WHERE id = $1::uuid`, pid) })
 
 	resp, err := http.Get(srv.URL + "/products?limit=2")
 	if err != nil {

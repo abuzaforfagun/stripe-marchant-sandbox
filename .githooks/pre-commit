@@ -1,0 +1,20 @@
+#!/bin/sh
+# Pre-commit: lint and test the backend (with the race detector) when Go code,
+# migrations or module files are staged.
+# Docs-only commits (plans, CLAUDE.md, .claude/) skip the checks.
+# Enable once per clone with: make hooks
+
+if ! git diff --cached --name-only | grep -qE '^backend/'; then
+  exit 0
+fi
+
+echo "pre-commit: backend changes staged, running lint and tests..."
+
+make lint || { echo "pre-commit: lint failed, commit aborted"; exit 1; }
+
+if command -v gcc >/dev/null 2>&1; then
+  make test-race || { echo "pre-commit: tests (-race) failed, commit aborted"; exit 1; }
+else
+  echo "pre-commit: WARNING gcc not found, running tests WITHOUT -race (install a C compiler)"
+  make test || { echo "pre-commit: tests failed, commit aborted"; exit 1; }
+fi

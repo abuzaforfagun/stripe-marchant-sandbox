@@ -1,0 +1,57 @@
+# CLAUDE.md
+
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+
+## What this is
+
+A learning sandbox for the Stripe payment lifecycle: a Go API (plus, later, a React app) where correctness comes first. Money must be stored safely and **double charges or double fulfilment must be impossible**. The work is planned feature by feature in `plans/`; `plans/00-master-plan.md` is the source of truth for scope, order, and invariants. Read the relevant feature plan before implementing, and update its "Implementation notes" when the build differs from the plan.
+
+Features are built in order (01 → 11). **No Stripe code or dependency before feature 05** — features 01–04 (setup, schema, orders API, idempotency) run without a Stripe account. Out of scope: subscriptions, Connect, tax, multi-currency pricing, auth (a static `customer_id` stands in).
+
+## Commands
+
+Run from the repo root (Makefile delegates into `backend/`):
+
+```sh
+cp .env.example .env     # first time; .env is git-ignored
+make up                  # docker compose up --build -d  (db → migrate → backend)
+make down
+make logs                # follow backend logs
+make test                # go test ./...
+make vet
+make tidy
+```
+
+Single test: `cd backend && go test ./internal/http -run TestName -v`. Concurrency tests should run with `-race`.
+
+The API is published on host port **8081** (override with `BACKEND_PORT`); inside Compose it listens on 8080. Health: `GET /healthz` (liveness), `GET /readyz` (pings the DB).
+
+## Architecture
+
+Monorepo: `backend/` (Go module `github.com/abuzaforfagun/stripe-marchant-sandbox`, Go 1.26) and `frontend/` (React + Vite, arrives in feature 11) are independent projects with their own tooling.
+
+- **Two binaries, one module.** `cmd/server` is the API (gin, `log/slog` JSON, graceful shutdown). `cmd/migrate` applies migrations and exits. Compose runs `migrate` as a one-shot service; `backend` depends on it with `service_completed_successfully`, so the API never starts on a failed migration. The API does **not** migrate on startup and should not need DDL rights. The migrator reads `MIGRATE_DATABASE_URL`; the API reads `DATABASE_URL`.
+- **Migrations** live in `backend/migrations/`, are embedded via `go:embed` (`migrations/embed.go`), and run through golang-migrate's `iofs` source with the `pgx5` driver (`internal/db.Migrate` rewrites `postgres://` to `pgx5://`).
+- **HTTP layer** (`internal/http/router.go`): middleware order is request ID (`X-Request-ID`, generated if absent) → access log → panic recovery → CORS restricted to `ALLOWED_ORIGIN`. CORS already allows the `Idempotency-Key` header. The router depends on small interfaces (e.g. `Pinger`), not on `*pgxpool.Pool` directly.
+- **Config** (`internal/config`) loads env vars and fails fast on missing required values. Stripe keys are added to config only in feature 05.
+- Planned packages: `internal/orders`, later `internal/payments`, `internal/webhooks`, `internal/ledger`.
+
+## Database
+
+The migrations in `backend/migrations/` are the only schema documentation. **Never edit a committed migration**; change things in a new one. Use the `database` skill for any schema or migration work; it holds the conventions and the verify steps.
+
+## Git
+
+Use the `commit` skill for commits. Commit messages are short and plain-language, and **never include a `Co-Authored-By` or any other Claude attribution line**.
+
+## Core invariants (the no-double-spend contract)
+
+1. Money is `BIGINT` minor units + a 3-letter currency. Never floats. Amount and currency always come from our DB, never from the client.
+2. One order has at most one *active* PaymentIntent (partial unique index).
+3. Every client-facing POST accepts an `Idempotency-Key` header, stored with a request hash and the saved response.
+4. From 05: every Stripe write call carries a deterministic `Idempotency-Key` derived from our own IDs.
+5. Webhooks verify the signature on the raw body before parsing, are deduplicated by Stripe event ID (unique), and are processed in one transaction. Webhooks, not client redirects, are the source of truth for payment state.
+6. State changes are conditional (`UPDATE ... WHERE status = '<expected>'`) so replays and out-of-order events are no-ops.
+7. Fulfilment happens exactly once, in the same transaction that flips the order to `paid`.
+
+The chosen Stripe flow is PaymentIntents + Payment Element, confirmed on the client. Use test-mode keys only and never log client secrets or card data.

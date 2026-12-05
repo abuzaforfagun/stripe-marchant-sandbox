@@ -40,8 +40,19 @@ services:
       migrate:
         condition: service_completed_successfully
 
+  # Forwards Stripe test-mode webhooks to the API. Only starts with `--profile dev`;
+  # the /webhooks/stripe endpoint arrives in feature 06. Copy the whsec_... it prints
+  # into .env as STRIPE_WEBHOOK_SECRET.
+  stripe-cli:
+    image: stripe/stripe-cli:latest
+    profiles: ["dev"]
+    command: listen --forward-to backend:8080/webhooks/stripe
+    environment:
+      STRIPE_API_KEY: ${STRIPE_SECRET_KEY:-}
+    depends_on:
+      - backend
+
   # frontend (React/Vite) is added with feature 11.
-  # stripe-cli (webhook forwarding) is added with feature 05/06.
 
 volumes:
   pgdata:

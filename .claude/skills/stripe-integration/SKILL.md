@@ -7,7 +7,7 @@ description: How this repo integrates Stripe (stripe-go client, PaymentIntents, 
 
 **Stripe starts at feature 05.** Before that, add no Stripe SDK, keys or calls. Specs: `plans/05-payment-intents.md`, `06-webhooks.md`, `07-ledger-and-fulfilment.md`, `08-refunds-and-disputes.md`, `09-reconciliation.md`. For general Stripe guidance use the `stripe-best-practices` skill; for API details use `stripe-docs`.
 
-> **Status:** written before any Stripe code exists. When feature 05 is built, make the code match, or update this skill to match what was built.
+> **Status:** feature 05 is built to match this (see `plans/05-payment-intents.md` implementation notes): `stripe-go/v87`, `internal/payments` with a `Gateway` interface and `paymentstest` fake. Two rules added by 05: there is no `failed` payment status (a declined PI stays live; only `canceled` ends it), and never log or wrap a raw `*stripe.Error` (its JSON can embed the client secret).
 
 ## Flow
 

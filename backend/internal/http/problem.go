@@ -2,6 +2,7 @@ package http
 
 import (
 	"encoding/json"
+	"log/slog"
 	"net/http"
 
 	"github.com/gin-gonic/gin"
@@ -25,4 +26,10 @@ func problemBody(status int, detail string) []byte {
 func writeProblem(c *gin.Context, status int, detail string) {
 	c.Data(status, problemType, problemBody(status, detail))
 	c.Abort()
+}
+
+// serverError logs an unexpected error with the request id and returns a bare 500.
+func serverError(c *gin.Context, log *slog.Logger, err error) {
+	log.Error("request failed", "request_id", c.GetString("request_id"), "error", err)
+	writeProblem(c, http.StatusInternalServerError, "")
 }

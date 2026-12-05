@@ -15,6 +15,7 @@ import (
 	apihttp "github.com/abuzaforfagun/stripe-marchant-sandbox/internal/http"
 	"github.com/abuzaforfagun/stripe-marchant-sandbox/internal/idempotency"
 	"github.com/abuzaforfagun/stripe-marchant-sandbox/internal/orders"
+	"github.com/abuzaforfagun/stripe-marchant-sandbox/internal/payments"
 	"github.com/abuzaforfagun/stripe-marchant-sandbox/internal/products"
 )
 
@@ -44,10 +45,15 @@ func run(log *slog.Logger) error {
 	go idem.RunCleanup(ctx, time.Hour, 24*time.Hour, func(err error) { log.Error("idempotency cleanup", "error", err) })
 
 	productsRepo := products.NewRepo(pool)
+	ordersRepo := orders.NewRepo(pool, productsRepo)
+	// Short Stripe timeout: /pay holds the order row lock while it calls Stripe.
+	gateway := payments.NewStripeGateway(cfg.StripeSecretKey, 10*time.Second)
 	deps := apihttp.Deps{
-		Products: productsRepo,
-		Orders:   orders.NewRepo(pool, productsRepo),
-		Idem:     idem,
+		Products:             productsRepo,
+		Orders:               ordersRepo,
+		Payments:             payments.NewService(pool, ordersRepo, gateway),
+		Idem:                 idem,
+		StripePublishableKey: cfg.StripePublishableKey,
 	}
 
 	srv := &http.Server{

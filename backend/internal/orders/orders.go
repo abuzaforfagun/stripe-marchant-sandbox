@@ -160,8 +160,50 @@ func (r *Repo) Create(ctx context.Context, q db.DBTX, in NewOrder) (Order, error
 	return o, nil
 }
 
-// Get returns an order with its items. The payment status is derived from the order until
-// feature 05 adds payments.
+// Payable is what a payment needs from an order. Amount and currency come only from here.
+type Payable struct {
+	ID          string
+	Status      string
+	TotalAmount int64
+	Currency    string
+}
+
+// CanPay reports whether a payment may be started or resumed for the order.
+func (p Payable) CanPay() bool { return p.Status == "pending" || p.Status == "awaiting_payment" }
+
+// LockForPayment locks the order row (SELECT ... FOR UPDATE) in the caller's transaction, so
+// concurrent payment starts for the same order run one at a time.
+func (r *Repo) LockForPayment(ctx context.Context, q db.DBTX, id string) (Payable, error) {
+	var p Payable
+	err := q.QueryRowContext(ctx,
+		`SELECT id::text, status, total_amount, currency FROM orders WHERE id = $1::uuid FOR UPDATE`, id).
+		Scan(&p.ID, &p.Status, &p.TotalAmount, &p.Currency)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Payable{}, ErrNotFound
+	}
+	return p, err
+}
+
+// MarkAwaitingPayment moves a pending order to awaiting_payment. The update is conditional, so
+// it changes nothing unless the order is still pending.
+func (r *Repo) MarkAwaitingPayment(ctx context.Context, q db.DBTX, id string) error {
+	res, err := q.ExecContext(ctx,
+		`UPDATE orders SET status = 'awaiting_payment', version = version + 1 WHERE id = $1::uuid AND status = 'pending'`, id)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n != 1 {
+		return fmt.Errorf("order %s is no longer pending", id)
+	}
+	return nil
+}
+
+// Get returns an order with its items. The payment status is derived from the order; feature 06
+// derives it from the payments table once webhooks update payment state.
 func (r *Repo) Get(ctx context.Context, id string) (Order, error) {
 	var o Order
 	err := r.pool.QueryRowContext(ctx,

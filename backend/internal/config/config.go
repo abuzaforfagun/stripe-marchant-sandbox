@@ -4,6 +4,7 @@ package config
 import (
 	"fmt"
 	"os"
+	"strings"
 	"time"
 )
 
@@ -13,6 +14,9 @@ type Config struct {
 	AllowedOrigin string
 	// IdempotencyLockTimeout is how long an unfinished idempotency claim is respected.
 	IdempotencyLockTimeout time.Duration
+	// Stripe test-mode keys. Live keys are refused.
+	StripeSecretKey      string
+	StripePublishableKey string
 }
 
 // Load reads configuration from environment variables and fails fast
@@ -22,6 +26,9 @@ func Load() (Config, error) {
 		DatabaseURL:   os.Getenv("DATABASE_URL"),
 		Port:          getenv("PORT", "8080"),
 		AllowedOrigin: os.Getenv("ALLOWED_ORIGIN"),
+
+		StripeSecretKey:      os.Getenv("STRIPE_SECRET_KEY"),
+		StripePublishableKey: os.Getenv("STRIPE_PUBLISHABLE_KEY"),
 	}
 	if cfg.DatabaseURL == "" {
 		return Config{}, fmt.Errorf("DATABASE_URL is required")
@@ -34,6 +41,13 @@ func Load() (Config, error) {
 		return Config{}, fmt.Errorf("IDEMPOTENCY_LOCK_TIMEOUT must be a positive duration like 60s")
 	}
 	cfg.IdempotencyLockTimeout = d
+	// Test mode only: a secret (sk_) or restricted (rk_) test key, and a test publishable key.
+	if !strings.HasPrefix(cfg.StripeSecretKey, "sk_test_") && !strings.HasPrefix(cfg.StripeSecretKey, "rk_test_") {
+		return Config{}, fmt.Errorf("STRIPE_SECRET_KEY is required and must be a test-mode key (sk_test_ or rk_test_)")
+	}
+	if !strings.HasPrefix(cfg.StripePublishableKey, "pk_test_") {
+		return Config{}, fmt.Errorf("STRIPE_PUBLISHABLE_KEY is required and must be a test-mode key (pk_test_)")
+	}
 	return cfg, nil
 }
 

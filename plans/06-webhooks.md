@@ -12,7 +12,7 @@ Add STRIPE_WEBHOOK_SECRET to config and a migration for stripe_events.
    - 0 rows inserted -> duplicate delivery, return 200 immediately.
 3. Dispatch by type, in the same tx:
    - `payment_intent.succeeded` -> payment `succeeded`, order `paid`, ledger rows, outbox row (feature 07).
-   - `payment_intent.payment_failed` -> payment `failed`, store `last_error`, order back to `pending`.
+   - `payment_intent.payment_failed` -> store `last_error`; the payment keeps Stripe's status (`requires_payment_method`, still live and retryable) and the order stays `awaiting_payment`. There is no `failed` status (see 05 implementation notes: marking a payable PI dead would allow a second one).
    - `payment_intent.processing`, `payment_intent.requires_action`, `payment_intent.canceled`.
    - `charge.refunded`, `charge.dispute.created` (feature 08).
 4. Mark event `processed_at`, commit, return 200. On handler error: roll back, return 500 so Stripe retries.

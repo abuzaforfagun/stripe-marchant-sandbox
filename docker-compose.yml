@@ -1,0 +1,47 @@
+services:
+  db:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: app
+      POSTGRES_PASSWORD: app
+      POSTGRES_DB: marchent
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U app -d marchent"]
+      interval: 3s
+      timeout: 3s
+      retries: 10
+
+  # One-shot: applies schema migrations and exits. The API waits for it.
+  migrate:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile.migrate
+    environment:
+      MIGRATE_DATABASE_URL: postgres://app:app@db:5432/marchent?sslmode=disable
+    restart: "no"
+    depends_on:
+      db:
+        condition: service_healthy
+
+  backend:
+    build: ./backend
+    env_file: .env
+    environment:
+      DATABASE_URL: postgres://app:app@db:5432/marchent?sslmode=disable
+      PORT: "8080"
+      ALLOWED_ORIGIN: http://localhost:5173
+    ports:
+      - "${BACKEND_PORT:-8081}:8080"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+
+  # frontend (React/Vite) is added with feature 11.
+  # stripe-cli (webhook forwarding) is added with feature 05/06.
+
+volumes:
+  pgdata:

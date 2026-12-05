@@ -17,4 +17,4 @@
 7. Crash between Stripe call and DB commit -> retry reuses the same PI via idempotency key.
 
 ## CI
-`go vet`, `golangci-lint`, `go test -race ./...` using a Postgres service container.
+The base workflow (gofmt, vet, migrations up/down/up, `go test -race` against Postgres) is built in [01b-ci.md](01b-ci.md). This feature adds `golangci-lint` and the concurrency and Stripe CLI tests to it.

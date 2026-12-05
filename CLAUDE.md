@@ -6,7 +6,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 A learning sandbox for the Stripe payment lifecycle: a Go API (plus, later, a React app) where correctness comes first. Money must be stored safely and **double charges or double fulfilment must be impossible**. The work is planned feature by feature in `plans/`; `plans/00-master-plan.md` is the source of truth for scope, order, and invariants. Read the relevant feature plan before implementing, and update its "Implementation notes" when the build differs from the plan.
 
-Features are built in order (01 → 11). **No Stripe code or dependency before feature 05** — features 01–04 (setup, schema, orders API, idempotency) run without a Stripe account. Out of scope: subscriptions, Connect, tax, multi-currency pricing, auth (a static `customer_id` stands in).
+Features are built in order (01 → 11; `01b` is the CI step, see `plans/01b-ci.md`). **No Stripe code or dependency before feature 05** — features 01–04 (setup, schema, orders API, idempotency) run without a Stripe account. Out of scope: subscriptions, Connect, tax, multi-currency pricing, auth (a static `customer_id` stands in).
 
 ## Commands
 
@@ -21,6 +21,8 @@ make test                # go test ./...
 make vet
 make tidy
 ```
+
+CI (`.github/workflows/ci.yml`) runs gofmt, vet, migrations up/down/up and `go test -race` against a Postgres service. DB constraint tests need `TEST_DATABASE_URL` and skip without it.
 
 Single test: `cd backend && go test ./internal/http -run TestName -v`. Concurrency tests should run with `-race`.
 

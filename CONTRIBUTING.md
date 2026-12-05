@@ -29,7 +29,7 @@ make lint
 make test-race    # needs a C compiler (gcc); use make test if you have none
 ```
 
-Lint and tests must pass locally (there is no CI yet), and new behaviour needs tests. Concurrency-sensitive code needs a test run with `-race`.
+Lint and tests must pass locally (CI in `.github/workflows/ci.yml` runs the same checks on every push and pull request), and new behaviour needs tests. Concurrency-sensitive code needs a test run with `-race`.
 
 ## Commit and PR style
 

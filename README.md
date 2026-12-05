@@ -88,6 +88,7 @@ Features are built in order. See [plans/00-master-plan.md](plans/00-master-plan.
 | # | Feature |
 |---|---|
 | 01 | [Project setup](plans/01-project-setup.md) (done) |
+| 01b | [CI](plans/01b-ci.md) |
 | 02 | [Database schema](plans/02-database-schema.md) |
 | 03 | [Orders API](plans/03-orders-api.md) |
 | 04 | [Idempotency](plans/04-idempotency.md) |

@@ -1,0 +1,55 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  backend:
+    runs-on: ubuntu-latest
+    services:
+      db:
+        image: postgres:16
+        env:
+          POSTGRES_USER: app
+          POSTGRES_PASSWORD: app
+          POSTGRES_DB: marchent
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U app -d marchent"
+          --health-interval 3s
+          --health-timeout 3s
+          --health-retries 10
+    env:
+      DB_URL: postgres://app:app@localhost:5432/marchent?sslmode=disable
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: backend/go.mod
+          cache-dependency-path: backend/go.sum
+
+      - name: Lint (gofmt + go vet)
+        run: |
+          test -z "$(gofmt -l .)"
+          go vet ./...
+
+      - name: Migrations apply up, down, up
+        run: |
+          MIGRATE_DATABASE_URL="$DB_URL" go run ./cmd/migrate
+          docker run --rm --network host -v "$GITHUB_WORKSPACE/backend/migrations:/migrations" \
+            migrate/migrate -path=/migrations -database "$DB_URL" down -all
+          MIGRATE_DATABASE_URL="$DB_URL" go run ./cmd/migrate
+
+      - name: Tests (race detector, real Postgres)
+        env:
+          TEST_DATABASE_URL: ${{ env.DB_URL }}
+        run: go test -race -count=1 ./...

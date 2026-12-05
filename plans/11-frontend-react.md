@@ -22,7 +22,7 @@ Vite + React + TypeScript, `react-router`, `@stripe/stripe-js`, `@stripe/react-s
 1. `npm create vite@latest frontend -- --template react-ts`.
 2. API client module with typed responses and error mapping (RFC 7807 JSON).
 3. Pages and routing, checkout form, polling hook.
-4. `frontend/Dockerfile` and compose service; Vite proxy or CORS to the backend.
+4. `frontend/Dockerfile` and compose service (add `frontend` to `docker-compose.yml`, Vite on 5173); Vite proxy or CORS to the backend.
 5. Add Vitest + Testing Library for the polling hook and checkout states.
 
 ## Done when

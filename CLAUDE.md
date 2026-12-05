@@ -33,10 +33,11 @@ The API is published on host port **8081** (override with `BACKEND_PORT`); insid
 Monorepo: `backend/` (Go module `github.com/abuzaforfagun/stripe-marchant-sandbox`, Go 1.26) and `frontend/` (React + Vite, arrives in feature 11) are independent projects with their own tooling.
 
 - **Two binaries, one module.** `cmd/server` is the API (gin, `log/slog` JSON, graceful shutdown). `cmd/migrate` applies migrations and exits. Compose runs `migrate` as a one-shot service; `backend` depends on it with `service_completed_successfully`, so the API never starts on a failed migration. The API does **not** migrate on startup and should not need DDL rights. The migrator reads `MIGRATE_DATABASE_URL`; the API reads `DATABASE_URL`.
-- **Migrations** live in `backend/migrations/`, are embedded via `go:embed` (`migrations/embed.go`), and run through golang-migrate's `iofs` source with the `pgx5` driver (`internal/db.Migrate` rewrites `postgres://` to `pgx5://`).
-- **HTTP layer** (`internal/http/router.go`): middleware order is request ID (`X-Request-ID`, generated if absent) → access log → panic recovery → CORS restricted to `ALLOWED_ORIGIN`. CORS already allows the `Idempotency-Key` header. The router depends on small interfaces (e.g. `Pinger`), not on `*pgxpool.Pool` directly.
+- **Migrations** live in `backend/migrations/`, are embedded via `go:embed` (`migrations/embed.go`), and run through golang-migrate's `iofs` source with its `postgres` driver. The app talks to Postgres through `database/sql` with the `lib/pq` driver (`internal/db.Open`); there is no pgx dependency.
+- **HTTP layer** (`internal/http/router.go`): middleware order is request ID (`X-Request-ID`, generated if absent) → access log → panic recovery → CORS restricted to `ALLOWED_ORIGIN`. CORS already allows the `Idempotency-Key` header. The router depends on small interfaces (e.g. `Pinger`), not on `*sql.DB` directly.
 - **Config** (`internal/config`) loads env vars and fails fast on missing required values. Stripe keys are added to config only in feature 05.
-- Planned packages: `internal/orders`, later `internal/payments`, `internal/webhooks`, `internal/ledger`.
+- **Separation of concerns.** One package per domain concept under `internal/`; in `internal/http`, one file per resource (handler interface, routes, handlers), with `Deps`, middleware and shared helpers in `router.go`/`problem.go`. Test files follow the same split, with shared setup in `helpers_test.go`. Decide where code belongs before writing it; do not append to whichever file is open. The `api`, `feature` and `testing` skills hold the details.
+- Domain packages: `internal/products` (catalog and price lookup) and `internal/orders` (orders; reads prices through products). Planned: later `internal/payments`, `internal/webhooks`, `internal/ledger`.
 
 ## Database
 

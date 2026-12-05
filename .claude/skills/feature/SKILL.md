@@ -18,6 +18,7 @@ Build feature `$ARGUMENTS` from `plans/`. Features are built in order and each p
 ## 2. Build
 
 - Implement only this feature's scope. Note ideas for later features instead of building them.
+- **Place code by concern before writing it.** List the concepts the feature touches (for example products vs orders, or a repo vs its HTTP handlers). Each concept that has its own table or will grow on its own gets its own package under `internal/`, and in `internal/http` its own file (see the `api` skill). When adding code, do not default to the file that is already open; decide where it belongs first.
 - **No Stripe SDK, keys or calls before feature 05.**
 - Schema work: use the `database` skill (new migration, never edit an applied one).
 - Keep the core invariants from the master plan: money as `BIGINT` minor units, amounts from our DB not the client, conditional state updates, idempotency keys.
@@ -29,10 +30,15 @@ Build feature `$ARGUMENTS` from `plans/`. Features are built in order and each p
 Work through the plan's **"Done when"** list item by item and run real checks:
 
 1. Run the **`test-runner`** agent (vet, unit + integration tests with `-race`, `make up` + `/readyz` on host port 8081). Fix failures and rerun until green.
-2. Run the reviewers, in parallel when both apply, on the uncommitted change:
+2. **Structure check** on the uncommitted change. Fix before moving on:
+   - Does any file hold more than one resource's types, routes, handlers or tests?
+   - Does any package own code for a second domain concept (for example a `Product` type inside `orders`)?
+   - Are shared helpers and `Deps` outside the resource files, and resource-only helpers inside them?
+   - Is any validation or business rule done twice in different layers?
+3. Run the reviewers, in parallel when both apply, on the uncommitted change:
    - **`migration-reviewer`** if any file in `backend/migrations/` changed.
    - **`payment-safety-reviewer`** if the change touches orders, payments, idempotency, webhooks, ledger, refunds or Stripe.
-3. Fix `critical`/`high`/`blocker` findings and rerun the affected checks. Tell the user about any finding you chose not to fix and why.
+4. Fix `critical`/`high`/`blocker` findings and rerun the affected checks. Tell the user about any finding you chose not to fix and why.
 
 Do not report the feature as done while any "Done when" item fails or was not checked. Say which items were checked and how.
 

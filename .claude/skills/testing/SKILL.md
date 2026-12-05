@@ -23,8 +23,10 @@ Never mock the database to test something a constraint, lock or transaction prot
 ## Setup
 
 - Integration tests carry `//go:build integration` on the first line so `go test ./...` stays fast and needs no Docker.
-- `internal/testutil` provides a helper that starts Postgres 16 with testcontainers-go, applies the real migrations via `db.Migrate`, and returns a `*pgxpool.Pool`. Start one container per package (`TestMain`) and isolate tests by truncating tables or using unique IDs, not one container per test.
+- `internal/testutil` provides a helper that starts Postgres 16 with testcontainers-go, applies the real migrations via `db.Migrate`, and returns a `*sql.DB`. Start one container per package (`TestMain`) and isolate tests by truncating tables or using unique IDs, not one container per test.
 - Tests live next to the code (`orders_test.go` in `internal/orders`). Use the external test package (`package orders_test`) when testing through the public API.
+- **One test file per resource, named after it** (`orders_test.go`, `products_test.go`). A test about one resource goes in that resource's file, not in whichever test file is open.
+- **Shared setup goes in `helpers_test.go`** in the same package (for example `newServer`, request helpers, fakes). A test file never relies on a helper defined in a differently named resource's test file.
 
 ## Running
 
@@ -41,7 +43,7 @@ For a full check (vet, all tests with `-race`, `make up` + `/readyz`), use the `
 ## Patterns
 
 - **Table-driven** tests with `t.Run(tc.name, ...)` for validation and state-transition rules.
-- **Constraints:** insert the invalid row and assert the Postgres error code (`pgconn.PgError.Code`, e.g. `23505` unique, `23514` check), not just "some error".
+- **Constraints:** insert the invalid row and assert the Postgres error code (`pq.Error.Code`, e.g. `23505` unique, `23514` check; `pq.Error.Constraint` names the constraint), not just "some error".
 - **Concurrency:** start N goroutines (e.g. 10–20) behind a shared start signal (`sync.WaitGroup` + a closed channel) so they really race, then assert the end state in the DB: exactly one payment row, one ledger pair, one outbox row. Assert on counts in the database, not on return values alone.
 - **HTTP handlers:** build the real router with `httptest.NewRecorder` / `httptest.NewServer`; assert status, the RFC 7807 error body, and the DB state.
 - **Stripe:** the fake client records calls and idempotency keys and can inject failures, including "Stripe succeeded but the response was lost", to prove a retry reuses the same PaymentIntent. Real Stripe test mode and `stripe trigger` are for manual and contract checks, not `go test`.

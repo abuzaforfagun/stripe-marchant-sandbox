@@ -13,6 +13,9 @@ Endpoint specs live in the feature plans (`plans/03-orders-api.md`, `04-idempote
 
 - `internal/http` owns the gin router, middleware and handlers. Handlers parse and validate input, call a domain service, and map the result to JSON. Business rules and SQL live in domain packages (`internal/orders`, later `payments`, `webhooks`, `ledger`), not in handlers.
 - Handlers depend on small interfaces defined where they are used (like `Pinger` in `router.go`), so they can be tested with fakes or real Postgres.
+- **One file per resource.** `orders.go`, `products.go`, later `payments.go`, `webhooks.go`. Each holds that resource's handler interface, its `registerXRoutes` function, its request structs and its handlers. Do not add a new resource's route or interface to an existing resource's file just because it is open.
+- **Shared pieces stay out of resource files.** `Deps`, `NewRouter`, middleware and helpers used by more than one resource (`writeProblem`, `serverError`) live in `router.go`, `problem.go` or a similarly named shared file. A helper used by only one resource lives in that resource's file (e.g. `intParam` in `products.go`).
+- Each domain concept is its own package under `internal/` (products, orders, later payments). A handler never imports another resource's repo directly; it uses the interface in its own file.
 - Register routes in `NewRouter`. Existing middleware order: request ID → access log → panic recovery → CORS. When adding allowed methods or headers, update the CORS config there.
 - Use the request context (`c.Request.Context()`) for DB and Stripe calls, with timeouts on outbound calls.
 

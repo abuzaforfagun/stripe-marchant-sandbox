@@ -5,11 +5,15 @@ import (
 	"database/sql"
 	"errors"
 	"os"
+	"strings"
 	"testing"
+
+	"github.com/google/uuid"
 
 	"github.com/lib/pq"
 
 	"github.com/abuzaforfagun/stripe-marchant-sandbox/internal/db"
+	"github.com/abuzaforfagun/stripe-marchant-sandbox/internal/testdb"
 )
 
 // testPool connects to a migrated Postgres given by TEST_DATABASE_URL.
@@ -264,4 +268,155 @@ func TestStripeEventConstraints(t *testing.T) {
 	if err := insert("evt_schematest2", "x", "flagged", true, "amount mismatch"); err != nil {
 		t.Fatalf("flagged event with error: %v", err)
 	}
+}
+
+// newPayment inserts a payment for order and removes it (after its ledger rows) afterwards.
+func newPayment(t *testing.T, pool *sql.DB, order string, attempt int, status string) string {
+	t.Helper()
+	ctx := context.Background()
+	var id string
+	pi := "pi_schematest" + strings.ReplaceAll(uuid.NewString(), "-", "")
+	if err := pool.QueryRowContext(ctx,
+		`INSERT INTO payments (order_id, attempt, stripe_payment_intent_id, status, amount, currency)
+		 VALUES ($1, $2, $3, $4, 1000, 'USD') RETURNING id`, order, attempt, pi, status).Scan(&id); err != nil {
+		t.Fatal(err)
+	}
+	// Registered after newOrder: runs before the order is deleted.
+	t.Cleanup(func() {
+		if err := testdb.PurgeLedger(ctx, pool, `SELECT $1::uuid`, order); err != nil {
+			t.Errorf("purge ledger: %v", err)
+		}
+		pool.ExecContext(ctx, `DELETE FROM payments WHERE id = $1`, id)
+	})
+	return id
+}
+
+type line struct {
+	account, direction string
+	amount             int64
+	currency           string
+}
+
+// postJournal writes a journal and its lines in one transaction and commits, so the deferred
+// balance check runs.
+func postJournal(ctx context.Context, pool *sql.DB, order, payment string, lines ...line) error {
+	tx, err := pool.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var jid string
+	if err := tx.QueryRowContext(ctx,
+		`INSERT INTO ledger_journals (kind, order_id, payment_id, currency)
+		 VALUES ('payment_succeeded', $1, $2, 'USD') RETURNING id`, order, payment).Scan(&jid); err != nil {
+		return err
+	}
+	for _, l := range lines {
+		if _, err := tx.ExecContext(ctx,
+			`INSERT INTO ledger_entries (journal_id, account, direction, amount, currency) VALUES ($1, $2, $3, $4, $5)`,
+			jid, l.account, l.direction, l.amount, l.currency); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+func wantAppendOnly(t *testing.T, err error) {
+	t.Helper()
+	if err == nil || !strings.Contains(err.Error(), "append-only") {
+		t.Fatalf("want append-only rejection, got %v", err)
+	}
+}
+
+func TestLedgerConstraints(t *testing.T) {
+	pool := testPool(t)
+	ctx := context.Background()
+	order := newOrder(t, pool, "USD")
+	paid := newPayment(t, pool, order, 1, "succeeded")
+	other := newPayment(t, pool, order, 2, "canceled")
+	debit := line{"stripe_receivable", "debit", 1000, "USD"}
+	credit := line{"revenue", "credit", 1000, "USD"}
+
+	if err := postJournal(ctx, pool, order, paid, debit, credit); err != nil {
+		t.Fatalf("balanced journal: %v", err)
+	}
+	// One payment_succeeded journal per payment: the guard against booking a payment twice.
+	wantConstraint(t, postJournal(ctx, pool, order, paid, debit, credit), "uq_ledger_journals_kind_payment")
+
+	// Checked at commit: debits must equal credits, with at least two entries.
+	wantConstraint(t, postJournal(ctx, pool, order, other, debit, line{"revenue", "credit", 900, "USD"}), "ck_ledger_journals_balanced")
+	wantConstraint(t, postJournal(ctx, pool, order, other, debit), "ck_ledger_journals_balanced")
+	wantConstraint(t, postJournal(ctx, pool, order, other), "ck_ledger_journals_balanced")
+
+	wantConstraint(t, postJournal(ctx, pool, order, other, line{"stripe_receivable", "debit", 0, "USD"}, line{"revenue", "credit", 0, "USD"}), "ck_ledger_entries_amount_positive")
+	wantConstraint(t, postJournal(ctx, pool, order, other, line{"cash", "debit", 1000, "USD"}, credit), "ck_ledger_entries_account")
+	wantConstraint(t, postJournal(ctx, pool, order, other, line{"stripe_receivable", "up", 1000, "USD"}, credit), "ck_ledger_entries_direction")
+	wantConstraint(t, postJournal(ctx, pool, order, other, line{"stripe_receivable", "debit", 1000, "EUR"}, credit), "fk_ledger_entries_journal")
+	_, err := pool.ExecContext(ctx, `INSERT INTO ledger_journals (kind, order_id, payment_id, currency) VALUES ('refund', $1, $2, 'USD')`, order, other)
+	wantConstraint(t, err, "ck_ledger_journals_kind")
+	_, err = pool.ExecContext(ctx, `INSERT INTO ledger_journals (kind, order_id, payment_id, currency) VALUES ('payment_succeeded', $1, $2, 'EUR')`, order, other)
+	wantConstraint(t, err, "fk_ledger_journals_order")
+	// A journal's payment must belong to the journal's order.
+	elsewhere := newPayment(t, pool, newOrder(t, pool, "USD"), 1, "succeeded")
+	wantConstraint(t, postJournal(ctx, pool, order, elsewhere, debit, credit), "fk_ledger_journals_payment")
+
+	// Append-only: no updates, deletes or truncates.
+	for _, stmt := range []string{
+		`UPDATE ledger_entries SET amount = 1 WHERE journal_id IN (SELECT id FROM ledger_journals WHERE payment_id = $1)`,
+		`DELETE FROM ledger_entries WHERE journal_id IN (SELECT id FROM ledger_journals WHERE payment_id = $1)`,
+		`UPDATE ledger_journals SET currency = 'USD' WHERE payment_id = $1`,
+		`DELETE FROM ledger_journals WHERE payment_id = $1`,
+	} {
+		_, err := pool.ExecContext(ctx, stmt, paid)
+		wantAppendOnly(t, err)
+	}
+	for _, table := range []string{"ledger_entries", "ledger_journals"} {
+		_, err := pool.ExecContext(ctx, `TRUNCATE `+table+` CASCADE`)
+		wantAppendOnly(t, err)
+	}
+
+	var journals, entries int
+	if err := pool.QueryRowContext(ctx,
+		`SELECT count(DISTINCT j.id), count(e.id) FROM ledger_journals j LEFT JOIN ledger_entries e ON e.journal_id = j.id WHERE j.order_id = $1`,
+		order).Scan(&journals, &entries); err != nil {
+		t.Fatal(err)
+	}
+	if journals != 1 || entries != 2 {
+		t.Fatalf("only the first journal may remain: %d journals, %d entries", journals, entries)
+	}
+}
+
+func TestOutboxAndFulfilmentConstraints(t *testing.T) {
+	pool := testPool(t)
+	ctx := context.Background()
+	order := newOrder(t, pool, "USD")
+	t.Cleanup(func() {
+		pool.ExecContext(ctx, `DELETE FROM outbox WHERE order_id = $1`, order)
+		pool.ExecContext(ctx, `DELETE FROM fulfilments WHERE order_id = $1`, order)
+	})
+
+	enqueue := func(topic string) error {
+		_, err := pool.ExecContext(ctx, `INSERT INTO outbox (topic, order_id) VALUES ($1, $2)`, topic, order)
+		return err
+	}
+	if err := enqueue("order.paid"); err != nil {
+		t.Fatal(err)
+	}
+	// One order.paid message per order: an order can only be queued for fulfilment once.
+	wantConstraint(t, enqueue("order.paid"), "uq_outbox_topic_order")
+	wantConstraint(t, enqueue("order.shipped"), "ck_outbox_topic")
+	_, err := pool.ExecContext(ctx, `UPDATE outbox SET attempts = -1 WHERE order_id = $1`, order)
+	wantConstraint(t, err, "ck_outbox_attempts_nonneg")
+	_, err = pool.ExecContext(ctx, `INSERT INTO outbox (topic, order_id) VALUES ('order.paid', $1)`, uuid.NewString())
+	wantConstraint(t, err, "fk_outbox_order")
+
+	fulfil := func() error {
+		_, err := pool.ExecContext(ctx, `INSERT INTO fulfilments (order_id) VALUES ($1)`, order)
+		return err
+	}
+	if err := fulfil(); err != nil {
+		t.Fatal(err)
+	}
+	// One fulfilment per order, however often the outbox message runs.
+	wantConstraint(t, fulfil(), "uq_fulfilments_order")
 }

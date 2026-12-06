@@ -14,9 +14,12 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/abuzaforfagun/stripe-marchant-sandbox/internal/fulfilment"
 	apihttp "github.com/abuzaforfagun/stripe-marchant-sandbox/internal/http"
 	"github.com/abuzaforfagun/stripe-marchant-sandbox/internal/idempotency"
+	"github.com/abuzaforfagun/stripe-marchant-sandbox/internal/ledger"
 	"github.com/abuzaforfagun/stripe-marchant-sandbox/internal/orders"
+	"github.com/abuzaforfagun/stripe-marchant-sandbox/internal/outbox"
 	"github.com/abuzaforfagun/stripe-marchant-sandbox/internal/payments"
 	"github.com/abuzaforfagun/stripe-marchant-sandbox/internal/payments/paymentstest"
 	"github.com/abuzaforfagun/stripe-marchant-sandbox/internal/products"
@@ -40,6 +43,7 @@ type env struct {
 	srv      *httptest.Server
 	pool     *sql.DB
 	gw       *paymentstest.Gateway
+	worker   *outbox.Worker
 	product  string
 	customer string
 	price    int64
@@ -57,6 +61,11 @@ func newEnv(t *testing.T) *env {
 	customer := "http-test-" + uuid.NewString()
 	t.Cleanup(func() {
 		mine := `SELECT id FROM orders WHERE customer_id = $1`
+		if err := testdb.PurgeLedger(ctx, pool, mine, customer); err != nil {
+			t.Errorf("purge ledger: %v", err)
+		}
+		pool.ExecContext(ctx, `DELETE FROM outbox WHERE order_id IN (`+mine+`)`, customer)
+		pool.ExecContext(ctx, `DELETE FROM fulfilments WHERE order_id IN (`+mine+`)`, customer)
 		pool.ExecContext(ctx, `DELETE FROM idempotency_keys WHERE scope IN (SELECT 'POST /orders/' || id || '/pay' FROM orders WHERE customer_id = $1)`, customer)
 		pool.ExecContext(ctx, `DELETE FROM payments WHERE order_id IN (`+mine+`)`, customer)
 		pool.ExecContext(ctx, `DELETE FROM orders WHERE customer_id = $1`, customer)
@@ -66,8 +75,12 @@ func newEnv(t *testing.T) *env {
 	productsRepo := products.NewRepo(pool)
 	ordersRepo := orders.NewRepo(pool, productsRepo)
 	gw := paymentstest.New()
-	paymentsSvc := payments.NewService(pool, ordersRepo, gw)
-	r := apihttp.NewRouter(pinger{}, "http://localhost", slog.New(slog.NewTextHandler(io.Discard, nil)),
+	paymentsSvc := payments.NewService(pool, ordersRepo, gw, ledger.NewRepo(pool), outbox.NewStore())
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	worker := outbox.NewWorker(pool, map[string]outbox.Handler{
+		outbox.TopicOrderPaid: fulfilment.NewHandler(fulfilment.LogEmailSender{Log: log}, log),
+	}, outbox.Config{}, log)
+	r := apihttp.NewRouter(pinger{}, "http://localhost", log,
 		apihttp.Deps{
 			Products:             productsRepo,
 			Orders:               ordersRepo,
@@ -78,7 +91,7 @@ func newEnv(t *testing.T) *env {
 		})
 	srv := httptest.NewServer(r)
 	t.Cleanup(srv.Close)
-	return &env{srv: srv, pool: pool, gw: gw, product: pid, customer: customer, price: price}
+	return &env{srv: srv, pool: pool, gw: gw, worker: worker, product: pid, customer: customer, price: price}
 }
 
 func newServer(t *testing.T) (*httptest.Server, string, int64) {

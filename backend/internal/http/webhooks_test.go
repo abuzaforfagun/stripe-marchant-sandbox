@@ -3,6 +3,7 @@ package http_test
 import (
 	"database/sql"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -14,6 +15,8 @@ import (
 	"github.com/google/uuid"
 	"github.com/stripe/stripe-go/v87/webhook"
 
+	"github.com/abuzaforfagun/stripe-marchant-sandbox/internal/ledger"
+	"github.com/abuzaforfagun/stripe-marchant-sandbox/internal/orders"
 	"github.com/abuzaforfagun/stripe-marchant-sandbox/internal/payments"
 )
 
@@ -470,5 +473,213 @@ func TestWebhookConcurrentEventsAndPay(t *testing.T) {
 	s := stateOf(t, e, oid, pi, "")
 	if s.payment != "succeeded" || s.order != "paid" || s.version != before.version+1 || e.gw.Created() != 1 {
 		t.Fatalf("want one PaymentIntent and the order paid once, got %+v (version before %d, created %d)", s, before.version, e.gw.Created())
+	}
+}
+
+// booked counts what feature 07 writes for an order.
+type booked struct{ journals, entries, outbox, fulfilments int }
+
+func bookedFor(t *testing.T, e *env, oid string) booked {
+	t.Helper()
+	var b booked
+	if err := e.pool.QueryRow(`SELECT
+		(SELECT count(*) FROM ledger_journals WHERE order_id = $1),
+		(SELECT count(*) FROM ledger_entries le JOIN ledger_journals lj ON lj.id = le.journal_id WHERE lj.order_id = $1),
+		(SELECT count(*) FROM outbox WHERE order_id = $1),
+		(SELECT count(*) FROM fulfilments WHERE order_id = $1)`, oid).
+		Scan(&b.journals, &b.entries, &b.outbox, &b.fulfilments); err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+// drainOutbox runs the worker on the order's messages until none are left.
+func drainOutbox(t *testing.T, e *env, oid string) {
+	t.Helper()
+	for range 10 {
+		handled, err := e.worker.ProcessNextFor(t.Context(), oid)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !handled {
+			return
+		}
+	}
+	t.Fatal("outbox did not drain")
+}
+
+func getOrder(t *testing.T, e *env, oid string) orders.Order {
+	t.Helper()
+	resp, err := http.Get(e.srv.URL + "/orders/" + oid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var o orders.Order
+	if err := json.NewDecoder(resp.Body).Decode(&o); err != nil {
+		t.Fatal(err)
+	}
+	return o
+}
+
+// Feature 07's "Done when": many deliveries of the same success at once, plus different events
+// for the same PaymentIntent, give 1 balanced journal, 1 outbox row and 1 fulfilment.
+func TestWebhookSucceededBooksAndFulfilsOnce(t *testing.T) {
+	e := newEnv(t)
+	oid, pi := payingOrder(t, e)
+	e.gw.SetStatus(pi, "succeeded", "")
+	evt := newEventID(t, e)
+	same := eventBody(evt, "payment_intent.succeeded", pi)
+	bodies := [][]byte{}
+	for range 10 {
+		bodies = append(bodies, same)
+	}
+	bodies = append(bodies,
+		eventBody(newEventID(t, e), "payment_intent.succeeded", pi),
+		eventBody(newEventID(t, e), "payment_intent.succeeded", pi))
+
+	var wg sync.WaitGroup
+	startGun := make(chan struct{})
+	errs := make(chan error, len(bodies))
+	for _, body := range bodies {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-startGun
+			code, b, err := deliverRaw(e, body, signature(body, testWebhookSecret, time.Now()))
+			if err == nil && code != http.StatusOK {
+				err = fmt.Errorf("status %d: %s", code, b)
+			}
+			errs <- err
+		}()
+	}
+	close(startGun)
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if b := bookedFor(t, e, oid); b != (booked{journals: 1, entries: 2, outbox: 1}) {
+		t.Fatalf("after the deliveries: %+v", b)
+	}
+	var debit, credit int64
+	if err := e.pool.QueryRow(`SELECT
+		coalesce(sum(le.amount) FILTER (WHERE le.direction = 'debit' AND le.account = 'stripe_receivable'), 0),
+		coalesce(sum(le.amount) FILTER (WHERE le.direction = 'credit' AND le.account = 'revenue'), 0)
+		FROM ledger_entries le JOIN ledger_journals lj ON lj.id = le.journal_id WHERE lj.order_id = $1`, oid).Scan(&debit, &credit); err != nil {
+		t.Fatal(err)
+	}
+	if debit != e.price || credit != e.price {
+		t.Fatalf("want DR stripe_receivable / CR revenue for %d, got %d / %d", e.price, debit, credit)
+	}
+	im, err := ledger.NewRepo(e.pool).Imbalances(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(im.UnbalancedJournals) != 0 {
+		t.Fatalf("unbalanced journals: %v", im.UnbalancedJournals)
+	}
+	if o := getOrder(t, e, oid); o.Status != "paid" || o.FulfilledAt != nil {
+		t.Fatalf("before the worker runs: %+v", o)
+	}
+
+	drainOutbox(t, e, oid)
+	drainOutbox(t, e, oid)
+	if b := bookedFor(t, e, oid); b != (booked{journals: 1, entries: 2, outbox: 1, fulfilments: 1}) {
+		t.Fatalf("after the worker: %+v", b)
+	}
+	if o := getOrder(t, e, oid); o.FulfilledAt == nil {
+		t.Fatal("fulfilled_at should be set once the worker has run")
+	}
+
+	// A later resend changes nothing.
+	send(t, e, evt, "payment_intent.succeeded", pi)
+	if b := bookedFor(t, e, oid); b != (booked{journals: 1, entries: 2, outbox: 1, fulfilments: 1}) {
+		t.Fatalf("after a resend: %+v", b)
+	}
+}
+
+// A failure anywhere in the paying transaction leaves nothing half-done.
+func TestWebhookFailureInPayingTxLeavesNothing(t *testing.T) {
+	e := newEnv(t)
+	oid, pi := payingOrder(t, e)
+	e.gw.SetStatus(pi, "succeeded", "")
+	// A clashing outbox row makes the enqueue, the last write of the paying tx, fail.
+	if _, err := e.pool.Exec(`INSERT INTO outbox (topic, order_id) VALUES ('order.paid', $1)`, oid); err != nil {
+		t.Fatal(err)
+	}
+	evt := newEventID(t, e)
+	body := eventBody(evt, "payment_intent.succeeded", pi)
+	if code, b := deliver(t, e, body, signature(body, testWebhookSecret, time.Now())); code != http.StatusInternalServerError {
+		t.Fatalf("want 500, got %d %s", code, b)
+	}
+	if s := stateOf(t, e, oid, pi, ""); s.order != "awaiting_payment" || s.payment != "requires_payment_method" {
+		t.Fatalf("nothing may change: %+v", s)
+	}
+	if b := bookedFor(t, e, oid); b.journals != 0 || b.entries != 0 || countEvents(t, e, evt) != 0 {
+		t.Fatalf("no ledger or event row may remain: %+v, events %d", b, countEvents(t, e, evt))
+	}
+
+	// Once the clash is gone, Stripe's retry pays and books the order.
+	if _, err := e.pool.Exec(`DELETE FROM outbox WHERE order_id = $1`, oid); err != nil {
+		t.Fatal(err)
+	}
+	if code, b := deliver(t, e, body, signature(body, testWebhookSecret, time.Now())); code != http.StatusOK {
+		t.Fatalf("retry: %d %s", code, b)
+	}
+	if b := bookedFor(t, e, oid); b != (booked{journals: 1, entries: 2, outbox: 1}) {
+		t.Fatalf("after retry: %+v", b)
+	}
+}
+
+// Only the path that pays the order books it: declines, processing, cancels, flagged events and
+// orders that were already paid write no ledger and no outbox row.
+func TestWebhookNoBookingWithoutPayingTheOrder(t *testing.T) {
+	e := newEnv(t)
+
+	oid, pi := payingOrder(t, e)
+	for _, step := range []struct{ status, typ string }{
+		{"processing", "payment_intent.processing"},
+		{"requires_payment_method", "payment_intent.payment_failed"},
+		{"requires_action", "payment_intent.requires_action"},
+		{"canceled", "payment_intent.canceled"},
+	} {
+		e.gw.SetStatus(pi, step.status, "")
+		send(t, e, newEventID(t, e), step.typ, pi)
+	}
+	if b := bookedFor(t, e, oid); b != (booked{}) {
+		t.Fatalf("non-success events booked something: %+v", b)
+	}
+
+	// Flagged: our amount disagrees with Stripe's.
+	flaggedOrder, flaggedPI := payingOrder(t, e)
+	if _, err := e.pool.Exec(`UPDATE payments SET amount = amount + 1 WHERE stripe_payment_intent_id = $1`, flaggedPI); err != nil {
+		t.Fatal(err)
+	}
+	e.gw.SetStatus(flaggedPI, "succeeded", "")
+	evt := newEventID(t, e)
+	send(t, e, evt, "payment_intent.succeeded", flaggedPI)
+	if s := stateOf(t, e, flaggedOrder, flaggedPI, evt); s.eventStatus != "flagged" {
+		t.Fatalf("want flagged, got %+v", s)
+	}
+	if b := bookedFor(t, e, flaggedOrder); b != (booked{}) {
+		t.Fatalf("a flagged event booked something: %+v", b)
+	}
+
+	// Already paid: only the payment row catches up.
+	paidOrder, paidPI := payingOrder(t, e)
+	if _, err := e.pool.Exec(`UPDATE orders SET status = 'paid', paid_at = now() WHERE id = $1`, paidOrder); err != nil {
+		t.Fatal(err)
+	}
+	e.gw.SetStatus(paidPI, "succeeded", "")
+	send(t, e, newEventID(t, e), "payment_intent.succeeded", paidPI)
+	if s := stateOf(t, e, paidOrder, paidPI, ""); s.payment != "succeeded" {
+		t.Fatalf("payment should catch up: %+v", s)
+	}
+	if b := bookedFor(t, e, paidOrder); b != (booked{}) {
+		t.Fatalf("an already-paid order was booked again: %+v", b)
 	}
 }

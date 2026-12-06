@@ -2,7 +2,7 @@
 
 A learning project for the Stripe payment lifecycle, built as a Go API (a React app comes later). Correctness comes first: money is stored safely, and a double charge or double fulfilment must be impossible.
 
-> **Status:** milestone M1 is done (features 01-04). Feature 05 adds Stripe PaymentIntents (`POST /orders/:id/pay`) and feature 06 adds Stripe webhooks (`POST /webhooks/stripe`), which mark orders paid. Ledger and fulfilment (07) are next.
+> **Status:** milestone M1 is done (features 01-04). Feature 05 adds Stripe PaymentIntents (`POST /orders/:id/pay`), feature 06 adds Stripe webhooks (`POST /webhooks/stripe`), which mark orders paid, and feature 07 books each payment in a double-entry ledger and fulfils the order exactly once. Refunds and disputes (08) are next.
 
 ## What it will do
 
@@ -32,7 +32,7 @@ The API listens on **http://localhost:8081** (set `BACKEND_PORT` to change it). 
 | `GET /readyz` | Readiness: the database is reachable |
 | `GET /products` | List products (`limit` 1-100, default 50; `offset`) |
 | `POST /orders` | Create an order; needs an `Idempotency-Key` header (a UUID) |
-| `GET /orders/:id` | Get one order with its items |
+| `GET /orders/:id` | Get one order with its items; `fulfilled_at` is set once the order has been fulfilled |
 | `POST /orders/:id/pay` | Start or resume payment; needs an `Idempotency-Key` header. Returns `{client_secret, publishable_key}` |
 | `POST /webhooks/stripe` | Stripe events; called by Stripe, needs a valid `Stripe-Signature` header |
 
@@ -46,7 +46,7 @@ stripe payment_intents confirm pi_... --payment-method pm_card_visa --return-url
 
 Stripe keys must be test-mode keys; the API refuses to start with live keys or without them (or without `STRIPE_WEBHOOK_SECRET`).
 
-`POST /webhooks/stripe` is how payment state changes. It checks the signature on the raw body (`400` if bad), stores each event once by its Stripe event id, and processes it in one transaction. For PaymentIntent events it fetches the PaymentIntent from Stripe and applies its current status, so replays and out-of-order events change nothing. On success the order becomes `paid`. A declined card leaves the PaymentIntent payable (the decline message is kept as `last_error`); only a canceled one lets `/pay` start a new attempt. Events that fail a safety check (for example an amount mismatch) are stored as `flagged` and change nothing. Locally, `docker compose --profile dev up -d stripe-cli` forwards Stripe's test webhooks to the API; after confirming a payment as above, `GET /orders/:id` shows it `paid`.
+`POST /webhooks/stripe` is how payment state changes. It checks the signature on the raw body (`400` if bad), stores each event once by its Stripe event id, and processes it in one transaction. For PaymentIntent events it fetches the PaymentIntent from Stripe and applies its current status, so replays and out-of-order events change nothing. On success the order becomes `paid`, and the same transaction books the payment in the ledger and queues the order for fulfilment (see below). A declined card leaves the PaymentIntent payable (the decline message is kept as `last_error`); only a canceled one lets `/pay` start a new attempt. Events that fail a safety check (for example an amount mismatch) are stored as `flagged` and change nothing. Locally, `docker compose --profile dev up -d stripe-cli` forwards Stripe's test webhooks to the API; after confirming a payment as above, `GET /orders/:id` shows it `paid`.
 
 ## Payment flow
 
@@ -68,6 +68,10 @@ Client                         API                                   Stripe
   |                              | verify signature, store event once  |
   |                              | lock order, fetch PaymentIntent --->|
   |                              | payment succeeded, order -> paid    |
+  |                              | ledger journal + outbox row (same tx)|
+  |                              |                                     |
+  |                              | outbox worker (background):         |
+  |                              |   fulfil once, set fulfilled_at     |
 ```
 
 Why it cannot charge twice:
@@ -79,7 +83,7 @@ Why it cannot charge twice:
 - **Webhooks decide payment state,** not the client or its return page.
 - **Each webhook event is processed once:** the Stripe event id is a primary key, and the order is marked paid with a conditional update, so a replayed success cannot pay twice.
 
-Not built yet: ledger and fulfilment (07), refunds (08) and the React checkout (11). The edge cases are listed in [plans/05-payment-intents.md](plans/05-payment-intents.md#implementation-notes) and [plans/06-webhooks.md](plans/06-webhooks.md#implementation-notes).
+Not built yet: refunds (08), reconciliation (09) and the React checkout (11). The edge cases are listed in [plans/05-payment-intents.md](plans/05-payment-intents.md#implementation-notes), [plans/06-webhooks.md](plans/06-webhooks.md#implementation-notes) and [plans/07-ledger-and-fulfilment.md](plans/07-ledger-and-fulfilment.md#implementation-notes).
 
 ## Webhook flow
 
@@ -108,6 +112,8 @@ Stripe                         API                                   Postgres
   |                              |   UPDATE payment status ----------->| WHERE status NOT IN
   |                              |                                     |   ('succeeded','canceled')
   |                              |   succeeded? order -> paid -------->| WHERE status = 'awaiting_payment'
+  |                              |     + ledger journal -------------->| one per payment (unique)
+  |                              |     + outbox row order.paid ------->| one per order (unique)
   |                              | other types: ignored                |
   |                              | UPDATE stripe_events status,        |
   |                              |   processed_at -------------------->|
@@ -135,6 +141,15 @@ Why replays and out-of-order events are harmless:
 - **A failure leaves no trace:** the event row is rolled back with everything else, so Stripe's retry runs it from the start.
 
 To rerun a flagged event after fixing the data, delete its row and resend it: `DELETE FROM stripe_events WHERE id = 'evt_...'`, then `stripe events resend evt_...`.
+
+## Ledger and fulfilment
+
+When a success pays an order, the webhook transaction also writes:
+
+- **A ledger journal:** debit `stripe_receivable`, credit `revenue`, for the payment amount. The ledger is double-entry and append-only: the database rejects updates and deletes, refuses to commit a journal whose debits and credits differ, and allows one `payment_succeeded` journal per payment.
+- **An outbox row** (`order.paid`), at most one per order.
+
+Both commit with the `paid` status or not at all. A background worker in the API process then picks up the outbox row (`FOR UPDATE SKIP LOCKED`, so several workers never take the same row) and fulfils the order. Fulfilment is simulated: a log line and a stub confirmation email. The worker can run a message more than once (for example after a crash), but `fulfilments` has one row per order, inserted in the same transaction as the work, so the order is fulfilled once. A failed attempt is retried with backoff (1s, 2s, 4s, ... up to 5 minutes); after 10 failures the row is left for a person (`attempts`, `last_error` on the `outbox` row).
 
 ## Commands
 
@@ -164,7 +179,8 @@ A single test: `cd backend && go test ./internal/http -run TestName -v`.
 backend/     Go API (module github.com/abuzaforfagun/stripe-marchant-sandbox)
   cmd/server   the API: gin, JSON logs, graceful shutdown
   cmd/migrate  applies migrations, then exits
-  internal/    config, db, http, products, orders, idempotency, payments, webhooks
+  internal/    config, db, http, products, orders, idempotency, payments, webhooks,
+               ledger, outbox, fulfilment
   migrations/  SQL migrations (the schema documentation)
   seed/        sample products for local development
 frontend/    React + Vite app (arrives in feature 11)
@@ -209,7 +225,7 @@ Features are built in order. See [plans/00-master-plan.md](plans/00-master-plan.
 | 04 | [Idempotency](plans/04-idempotency.md) (done) |
 | 05 | [PaymentIntents](plans/05-payment-intents.md) (done) |
 | 06 | [Webhooks](plans/06-webhooks.md) (done) |
-| 07 | [Ledger and fulfilment](plans/07-ledger-and-fulfilment.md) |
+| 07 | [Ledger and fulfilment](plans/07-ledger-and-fulfilment.md) (done) |
 | 08 | [Refunds and disputes](plans/08-refunds-and-disputes.md) |
 | 09 | [Reconciliation](plans/09-reconciliation.md) |
 | 10 | [Testing](plans/10-testing.md) |

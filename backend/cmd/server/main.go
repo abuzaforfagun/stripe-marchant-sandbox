@@ -12,9 +12,12 @@ import (
 
 	"github.com/abuzaforfagun/stripe-marchant-sandbox/internal/config"
 	"github.com/abuzaforfagun/stripe-marchant-sandbox/internal/db"
+	"github.com/abuzaforfagun/stripe-marchant-sandbox/internal/fulfilment"
 	apihttp "github.com/abuzaforfagun/stripe-marchant-sandbox/internal/http"
 	"github.com/abuzaforfagun/stripe-marchant-sandbox/internal/idempotency"
+	"github.com/abuzaforfagun/stripe-marchant-sandbox/internal/ledger"
 	"github.com/abuzaforfagun/stripe-marchant-sandbox/internal/orders"
+	"github.com/abuzaforfagun/stripe-marchant-sandbox/internal/outbox"
 	"github.com/abuzaforfagun/stripe-marchant-sandbox/internal/payments"
 	"github.com/abuzaforfagun/stripe-marchant-sandbox/internal/products"
 	"github.com/abuzaforfagun/stripe-marchant-sandbox/internal/webhooks"
@@ -50,7 +53,23 @@ func run(log *slog.Logger) error {
 	// Short Stripe timeout: /pay holds the order row lock while it calls Stripe.
 	// The webhook handler also holds the order lock while it fetches the PaymentIntent.
 	gateway := payments.NewStripeGateway(cfg.StripeSecretKey, 10*time.Second)
-	paymentsSvc := payments.NewService(pool, ordersRepo, gateway)
+	paymentsSvc := payments.NewService(pool, ordersRepo, gateway, ledger.NewRepo(pool), outbox.NewStore())
+
+	// The outbox worker fulfils paid orders after their transaction commits. On shutdown it
+	// stops with ctx; a message in progress rolls back and stays pending.
+	worker := outbox.NewWorker(pool, map[string]outbox.Handler{
+		outbox.TopicOrderPaid: fulfilment.NewHandler(fulfilment.LogEmailSender{Log: log}, log),
+	}, outbox.Config{}, log)
+	workerDone := make(chan struct{})
+	go func() {
+		defer close(workerDone)
+		log.Info("outbox worker started")
+		worker.Run(ctx)
+	}()
+	defer func() {
+		stop()
+		<-workerDone
+	}()
 	deps := apihttp.Deps{
 		Products:             productsRepo,
 		Orders:               ordersRepo,

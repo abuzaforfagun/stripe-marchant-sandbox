@@ -50,6 +50,7 @@ type Order struct {
 	Currency      string     `json:"currency"`
 	CreatedAt     time.Time  `json:"created_at"`
 	PaidAt        *time.Time `json:"paid_at"`
+	FulfilledAt   *time.Time `json:"fulfilled_at"`
 	Items         []Item     `json:"items"`
 }
 
@@ -171,12 +172,14 @@ type Payable struct {
 // CanPay reports whether a payment may be started or resumed for the order.
 func (p Payable) CanPay() bool { return p.Status == "pending" || p.Status == "awaiting_payment" }
 
-// LockForPayment locks the order row (SELECT ... FOR UPDATE) in the caller's transaction, so
-// concurrent payment starts for the same order run one at a time.
+// LockForPayment locks the order row in the caller's transaction, so concurrent payment starts
+// and webhook events for the same order run one at a time. FOR NO KEY UPDATE is exclusive
+// between them, like FOR UPDATE, but does not block foreign-key checks from other tables (for
+// example the outbox worker inserting a fulfilment for this order), since we never change keys.
 func (r *Repo) LockForPayment(ctx context.Context, q db.DBTX, id string) (Payable, error) {
 	var p Payable
 	err := q.QueryRowContext(ctx,
-		`SELECT id::text, status, total_amount, currency FROM orders WHERE id = $1::uuid FOR UPDATE`, id).
+		`SELECT id::text, status, total_amount, currency FROM orders WHERE id = $1::uuid FOR NO KEY UPDATE`, id).
 		Scan(&p.ID, &p.Status, &p.TotalAmount, &p.Currency)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Payable{}, ErrNotFound
@@ -223,12 +226,15 @@ func (r *Repo) MarkPaid(ctx context.Context, q db.DBTX, id string) error {
 }
 
 // Get returns an order with its items. The payment status is derived from the order, which the
-// payment webhook (feature 06) moves to paid.
+// payment webhook (feature 06) moves to paid. FulfilledAt is set once the outbox worker has
+// fulfilled the order (feature 07).
 func (r *Repo) Get(ctx context.Context, id string) (Order, error) {
 	var o Order
 	err := r.pool.QueryRowContext(ctx,
-		`SELECT id::text, customer_id, status, total_amount, currency, created_at, paid_at FROM orders WHERE id = $1::uuid`, id).
-		Scan(&o.ID, &o.CustomerID, &o.Status, &o.TotalAmount, &o.Currency, &o.CreatedAt, &o.PaidAt)
+		`SELECT o.id::text, o.customer_id, o.status, o.total_amount, o.currency, o.created_at, o.paid_at, f.created_at
+		 FROM orders o LEFT JOIN fulfilments f ON f.order_id = o.id
+		 WHERE o.id = $1::uuid`, id).
+		Scan(&o.ID, &o.CustomerID, &o.Status, &o.TotalAmount, &o.Currency, &o.CreatedAt, &o.PaidAt, &o.FulfilledAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Order{}, ErrNotFound
 	}

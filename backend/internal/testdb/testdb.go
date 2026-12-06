@@ -27,3 +27,25 @@ func Pool(t *testing.T) *sql.DB {
 	t.Cleanup(func() { pool.Close() })
 	return pool
 }
+
+// PurgeLedger deletes the ledger journals and entries of the orders selected by ordersQuery
+// (a SELECT returning order ids, with args). The ledger is append-only, so it runs with
+// triggers off (session_replication_role = replica), which needs a superuser. Test cleanup only.
+func PurgeLedger(ctx context.Context, pool *sql.DB, ordersQuery string, args ...any) error {
+	tx, err := pool.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, `SET LOCAL session_replication_role = replica`); err != nil {
+		return err
+	}
+	journals := `SELECT id FROM ledger_journals WHERE order_id IN (` + ordersQuery + `)`
+	if _, err := tx.ExecContext(ctx, `DELETE FROM ledger_entries WHERE journal_id IN (`+journals+`)`, args...); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM ledger_journals WHERE id IN (`+journals+`)`, args...); err != nil {
+		return err
+	}
+	return tx.Commit()
+}

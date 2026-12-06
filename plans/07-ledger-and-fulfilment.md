@@ -157,3 +157,39 @@ Run these against real Postgres with the fake Stripe gateway, using `-race`.
 - Running a processed outbox message again doesn't fulfil the order a second time.
 - Both check queries return no rows, and the ledger tables refuse updates, deletes and unbalanced journals.
 - In Stripe test mode, paying with `pm_card_visa` marks the order `paid`, creates one journal, and sets `fulfilled_at` within about a second. Resending the success with `stripe events resend` changes nothing.
+
+## Implementation notes
+- **Code:** `internal/ledger` (`RecordPaymentSucceeded`, `Imbalances`), `internal/outbox` (`Store.Enqueue`, `Worker` with `Run`, `ProcessNext`, `ProcessNextFor`), `internal/fulfilment` (`order.paid` handler, `EmailSender` with a logging stub). `payments.NewService` now takes a `Ledger` and an `Outbox`; `Sync` calls both inside `if payOrder` after `MarkPaid`. `cmd/server` starts the worker (logs "outbox worker started") and waits for it on shutdown. Migrations `000005_ledger` and `000006_outbox_fulfilments`.
+- **Stronger than planned in the schema:**
+  - A journal's payment must belong to the journal's order and currency. `fk_ledger_journals_payment` is `(payment_id, order_id, currency)` → `payments`, so 000005 also adds `uq_payments_id_order_currency` on `payments`.
+  - TRUNCATE is blocked too, not only UPDATE/DELETE.
+  - Known gap: the balance check alone would let a later transaction add a balanced pair of entries to an existing journal. The code never does this (entries are only written with their journal). This is documented on `ledger_entries.journal_id`.
+- **Order lock is now `FOR NO KEY UPDATE`** (`orders.LockForPayment`, used by `/pay` and `Sync`). It is still exclusive between them. But it no longer blocks foreign-key checks from other tables: with `FOR UPDATE`, the worker's `INSERT INTO fulfilments` waited behind a webhook holding the order lock during its Stripe call. The worker also sets `lock_timeout = 5s`.
+- **Worker details that differ from the plan:**
+  - It only claims topics it has a handler for.
+  - A failed handler is undone with a savepoint, and the failure is recorded in the same transaction while it still holds the row lock (not "roll back, then a separate statement"). If that transaction is unusable (e.g. the timeout passed), the failure is recorded in a separate statement.
+  - A handler panic is recovered and counts as a failed attempt. Otherwise the server would crash, restart, and claim the same message again.
+  - After any error, `Run` waits `Interval`, so a persistent error can't become a tight loop.
+  - **Shutdown finishes the claimed message.** The message runs on a context detached from `Run`'s, bounded by `MessageTimeout` (default 30s). So a routine deploy doesn't resend an email that already went out. A timeout counts as a failed attempt.
+  - Handler errors are stored in `outbox.last_error`, so handlers must not return personal data (documented on `outbox.Handler` and `fulfilment.EmailSender`).
+- **`fulfilled_at`:** `orders.Get` LEFT JOINs `fulfilments`. It reads that table but doesn't own it.
+- **Tests and a shared database:**
+  - Test packages share one database and run in parallel, so tests only process their own orders' messages (`ProcessNextFor`). A worker test with no handlers claims nothing.
+  - **Locally, `TEST_DATABASE_URL` must not be the database a running backend uses.** The backend's worker takes the tests' outbox messages: this happened during the build. Use a separate database, e.g. `CREATE DATABASE marchent_test` in the Compose db and `TEST_DATABASE_URL=postgres://app:app@localhost:5432/marchent_test?sslmode=disable`. CI runs no backend, so it is unaffected.
+  - The ledger is append-only, so test cleanup uses `testdb.PurgeLedger`. It deletes with `session_replication_role = replica`, which needs a superuser (the Compose and CI `app` user is one).
+- **For 08:**
+  - Add the refund/dispute journal kinds, accounts and their own dedupe keys in a new migration. This replaces the `kind` and `account` CHECKs and adds partial uniques.
+  - The fulfilment handler does not check that the order is still `paid`. If an order can be refunded before the worker runs, decide whether it should still be fulfilled.
+- **For 09:** `ledger.Repo.Imbalances` gives the ledger part of the report. Outbox rows with `attempts >= 10` and `processed_at IS NULL` are the "needs a person" list.
+- **Not done:** Stripe fees and payouts (as planned). Nothing stops the API's DB role, if it owns the tables, from `ALTER TABLE ... DISABLE TRIGGER`. Revoking DDL rights from the API role is a later hardening step.
+- **Verified:**
+  - Tests on real Postgres:
+    - The "Done when" test: 10 concurrent deliveries of one success plus 2 other event ids for the same PI give 1 journal (2 balanced entries), 1 outbox row and 1 fulfilment, and `fulfilled_at` is set.
+    - A failure in the paying tx leaves nothing, and the retry succeeds.
+    - Declines, processing, cancels, flagged events and already-paid orders book nothing.
+    - Schema guards: duplicate journal, unbalanced/one-line/empty journal, append-only, entry and payment currency or order mismatch, one outbox row and one fulfilment per order.
+    - Worker: two workers race on 10 messages (each handled once), retry with backoff and rolled-back writes, max attempts, finish on cancel, timeout, panic, `Run` stops.
+    - A redelivered message doesn't fulfil or email twice.
+  - Migrations up → down → up.
+  - `-race` was not run locally (no gcc); CI runs it.
+  - Live in test mode: `/pay` then `pm_card_visa` → order `paid`, journal DR `stripe_receivable` / CR `revenue` 37307 USD, `fulfilled_at` 0.8s after `paid_at`. 3× `stripe events resend` were duplicates: order version, journal, outbox and fulfilment counts unchanged.

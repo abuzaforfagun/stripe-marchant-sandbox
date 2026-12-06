@@ -8,7 +8,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/abuzaforfagun/stripe-marchant-sandbox/internal/ledger"
 	"github.com/abuzaforfagun/stripe-marchant-sandbox/internal/orders"
+	"github.com/abuzaforfagun/stripe-marchant-sandbox/internal/outbox"
 	"github.com/abuzaforfagun/stripe-marchant-sandbox/internal/payments"
 	"github.com/abuzaforfagun/stripe-marchant-sandbox/internal/payments/paymentstest"
 	"github.com/abuzaforfagun/stripe-marchant-sandbox/internal/products"
@@ -45,7 +47,7 @@ func newOrder(t *testing.T, pool *sql.DB, total int64) string {
 }
 
 func newService(pool *sql.DB, gw payments.Gateway) *payments.Service {
-	return payments.NewService(pool, orders.NewRepo(pool, products.NewRepo(pool)), gw)
+	return payments.NewService(pool, orders.NewRepo(pool, products.NewRepo(pool)), gw, ledger.NewRepo(pool), outbox.NewStore())
 }
 
 // start runs Service.Start in its own transaction, commits, and returns the PaymentIntent id.

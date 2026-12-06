@@ -11,6 +11,7 @@ import (
 	"fmt"
 
 	"github.com/abuzaforfagun/stripe-marchant-sandbox/internal/db"
+	"github.com/abuzaforfagun/stripe-marchant-sandbox/internal/ledger"
 	"github.com/abuzaforfagun/stripe-marchant-sandbox/internal/orders"
 )
 
@@ -61,6 +62,17 @@ type Orders interface {
 	MarkPaid(ctx context.Context, q db.DBTX, id string) error
 }
 
+// Ledger books money. Sync calls it in the transaction that marks the order paid.
+type Ledger interface {
+	RecordPaymentSucceeded(ctx context.Context, q db.DBTX, p ledger.PaymentPosted) error
+}
+
+// Outbox queues work to run after commit. Sync queues the order's fulfilment in the
+// transaction that marks the order paid.
+type Outbox interface {
+	Enqueue(ctx context.Context, q db.DBTX, topic, orderID string, payload any) error
+}
+
 // liveStatuses must match the predicate of uq_payments_one_live_per_order.
 const liveStatuses = `('requires_payment_method','requires_confirmation','requires_action','processing','succeeded')`
 
@@ -68,10 +80,12 @@ type Service struct {
 	pool    *sql.DB
 	orders  Orders
 	gateway Gateway
+	ledger  Ledger
+	outbox  Outbox
 }
 
-func NewService(pool *sql.DB, o Orders, g Gateway) *Service {
-	return &Service{pool: pool, orders: o, gateway: g}
+func NewService(pool *sql.DB, o Orders, g Gateway, l Ledger, ob Outbox) *Service {
+	return &Service{pool: pool, orders: o, gateway: g, ledger: l, outbox: ob}
 }
 
 // Start returns the id of the order's live PaymentIntent, creating one if there is none.

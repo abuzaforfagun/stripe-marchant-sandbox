@@ -7,6 +7,8 @@ import (
 	"fmt"
 
 	"github.com/abuzaforfagun/stripe-marchant-sandbox/internal/db"
+	"github.com/abuzaforfagun/stripe-marchant-sandbox/internal/ledger"
+	"github.com/abuzaforfagun/stripe-marchant-sandbox/internal/outbox"
 )
 
 // SyncOutcome says what Sync did.
@@ -46,8 +48,10 @@ func isFinal(status string) bool { return status == "succeeded" || status == "ca
 // statuses it follows Stripe in any direction (a decline moves processing back to
 // requires_payment_method, and the PaymentIntent stays payable).
 //
-// On success the order is marked paid in the same transaction. Feature 07 adds the ledger
-// entries and the outbox row at that point.
+// When a success pays the order, the same transaction marks the order paid, books the payment in
+// the ledger and queues the order's fulfilment (plans/07). These three happen together or not at
+// all, and only on the path that actually pays the order: never for a replay, an order that was
+// already paid, or a flagged event.
 func (s *Service) Sync(ctx context.Context, tx db.DBTX, piID string) (SyncResult, error) {
 	var orderID string
 	err := tx.QueryRowContext(ctx,
@@ -119,10 +123,21 @@ func (s *Service) Sync(ctx context.Context, tx db.DBTX, piID string) (SyncResult
 		return SyncResult{}, fmt.Errorf("payment %s changed while locked", payID)
 	}
 	if payOrder {
+		// MarkPaid fails if the order is no longer awaiting payment. Under the order lock that
+		// cannot happen, so an error means our assumptions are wrong: roll everything back.
 		if err := s.orders.MarkPaid(ctx, tx, o.ID); err != nil {
 			return SyncResult{}, err
 		}
-		// Feature 07: write the ledger pair and the order.paid outbox row here.
+		// Both writes are also guarded by unique keys (one journal per payment, one order.paid
+		// message per order), so even a logic bug cannot book or fulfil twice: the tx would fail.
+		if err := s.ledger.RecordPaymentSucceeded(ctx, tx, ledger.PaymentPosted{
+			OrderID: o.ID, PaymentID: payID, Amount: amount, Currency: currency,
+		}); err != nil {
+			return SyncResult{}, err
+		}
+		if err := s.outbox.Enqueue(ctx, tx, outbox.TopicOrderPaid, o.ID, map[string]string{"payment_id": payID}); err != nil {
+			return SyncResult{}, err
+		}
 	}
 	return SyncResult{Outcome: SyncOK}, nil
 }

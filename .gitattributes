@@ -1,0 +1,3 @@
+# Check out text files with LF on every OS. gofmt (pre-commit hook and CI) and the
+# shell hooks expect LF; with core.autocrlf=true, Windows checkouts got CRLF and failed lint.
+* text=auto eol=lf

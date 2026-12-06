@@ -67,11 +67,15 @@ Client                         API                                   Stripe
   |                              |<---- webhook: succeeded ------------|
   |                              | verify signature, store event once  |
   |                              | lock order, fetch PaymentIntent --->|
-  |                              | payment succeeded, order -> paid    |
-  |                              | ledger journal + outbox row (same tx)|
+  |                              | payment succeeded, order -> paid,   |
+  |                              | ledger journal, outbox row (one tx) |
   |                              |                                     |
-  |                              | outbox worker (background):         |
-  |                              |   fulfil once, set fulfilled_at     |
+  |                              | outbox worker, in the background:   |
+  |                              | fulfil the order once               |
+  | GET /orders/:id              |                                     |
+  |----------------------------->|                                     |
+  |<-- 200 {status: paid,        |                                     |
+  |    fulfilled_at, ...} -------|                                     |
 ```
 
 Why it cannot charge twice:
@@ -82,6 +86,7 @@ Why it cannot charge twice:
 - **The client secret is never stored:** the idempotency record keeps only the PaymentIntent id, and every response fetches the secret from Stripe.
 - **Webhooks decide payment state,** not the client or its return page.
 - **Each webhook event is processed once:** the Stripe event id is a primary key, and the order is marked paid with a conditional update, so a replayed success cannot pay twice.
+- **Booked and fulfilled once:** the ledger journal and the outbox row are written in the same transaction that marks the order paid, and unique keys allow one of each per payment or order. The `fulfilments` table allows one row per order, however often the worker runs.
 
 Not built yet: refunds (08), reconciliation (09) and the React checkout (11). The edge cases are listed in [plans/05-payment-intents.md](plans/05-payment-intents.md#implementation-notes), [plans/06-webhooks.md](plans/06-webhooks.md#implementation-notes) and [plans/07-ledger-and-fulfilment.md](plans/07-ledger-and-fulfilment.md#implementation-notes).
 
@@ -149,7 +154,41 @@ When a success pays an order, the webhook transaction also writes:
 - **A ledger journal:** debit `stripe_receivable`, credit `revenue`, for the payment amount. The ledger is double-entry and append-only: the database rejects updates and deletes, refuses to commit a journal whose debits and credits differ, and allows one `payment_succeeded` journal per payment.
 - **An outbox row** (`order.paid`), at most one per order.
 
-Both commit with the `paid` status or not at all. A background worker in the API process then picks up the outbox row (`FOR UPDATE SKIP LOCKED`, so several workers never take the same row) and fulfils the order. Fulfilment is simulated: a log line and a stub confirmation email. The worker can run a message more than once (for example after a crash), but `fulfilments` has one row per order, inserted in the same transaction as the work, so the order is fulfilled once. A failed attempt is retried with backoff (1s, 2s, 4s, ... up to 5 minutes); after 10 failures the row is left for a person (`attempts`, `last_error` on the `outbox` row).
+Both commit with the `paid` status or not at all. Then a background worker in the API process fulfils the order. Fulfilment is simulated: a log line and a stub confirmation email.
+
+What the worker does with one outbox row. Everything between `BEGIN` and `COMMIT` is one transaction; it polls every second when there is nothing to do.
+
+```
+Outbox worker                                                  Postgres
+  | BEGIN, lock_timeout 5s ------------------------------------->|
+  | claim the next pending row: processed_at IS NULL,            |
+  |   available_at <= now(), attempts < 10                       |
+  |   FOR UPDATE SKIP LOCKED ----------------------------------->| a row another worker holds
+  |                                                              |   is skipped, not waited on
+  | none? wait 1s and look again                                 |
+  |                                                              |
+  | SAVEPOINT                                                    |
+  | INSERT fulfilments (order_id) ON CONFLICT DO NOTHING ------->| one row per order (unique)
+  |   0 rows: already fulfilled, nothing to do                   |
+  |   1 row: log "order fulfilled", send the stub email          |
+  | UPDATE outbox SET processed_at = now() --------------------->|
+  | COMMIT ----------------------------------------------------->|
+  |                                                              |
+  | the work failed (error or panic)?                            |
+  |   ROLLBACK TO SAVEPOINT: the fulfilments row is undone       |
+  |   attempts + 1, last_error, available_at = now() + backoff ->| 1s, 2s, 4s, ... up to 5 min
+  |   COMMIT; after 10 failures the row waits for a person       |
+```
+
+Why an order is fulfilled once:
+
+- **One message per order:** the outbox row is written with the order's `paid` status, and a unique key allows one `order.paid` row per order.
+- **One worker per message at a time:** `FOR UPDATE SKIP LOCKED` hands a row to one worker; others move on to the next row.
+- **Reruns do nothing:** the worker may run a message again (for example after a crash between the work and the commit), but the `fulfilments` row is already there, so it stops.
+- **A failure leaves no half state:** the `fulfilments` row is rolled back with the failed work, so the retry does the work from the start.
+- **Shutdown finishes the message in progress** (up to 30 seconds), so a deploy doesn't redo work that already happened.
+
+Work outside the database, like a real email, can't join the transaction. A real integration would pass the order id to its provider as an idempotency key.
 
 ## Commands
 

@@ -37,11 +37,18 @@ func TestSeedIsRepeatable(t *testing.T) {
 	if got := count(seededCount); got != 100 {
 		t.Fatalf("want 100 seeded products, got %d", got)
 	}
-	total := count(`SELECT count(*) FROM products`)
-	if _, err := pool.ExecContext(ctx, string(sql)); err != nil {
+	// Judge the rerun by its own result, not by counting the whole table: other packages' tests
+	// add and remove products in the same database at the same time.
+	res, err := pool.ExecContext(ctx, string(sql))
+	if err != nil {
 		t.Fatalf("seed rerun: %v", err)
 	}
-	if after := count(`SELECT count(*) FROM products`); after != total {
-		t.Fatalf("rerun changed row count %d -> %d", total, after)
+	if n, err := res.RowsAffected(); err != nil {
+		t.Fatal(err)
+	} else if n != 0 {
+		t.Fatalf("rerun inserted %d rows, want 0", n)
+	}
+	if got := count(seededCount); got != 100 {
+		t.Fatalf("after rerun: want 100 seeded products, got %d", got)
 	}
 }

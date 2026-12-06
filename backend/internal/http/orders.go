@@ -14,13 +14,29 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/abuzaforfagun/stripe-marchant-sandbox/internal/db"
+	"github.com/abuzaforfagun/stripe-marchant-sandbox/internal/disputes"
 	"github.com/abuzaforfagun/stripe-marchant-sandbox/internal/orders"
+	"github.com/abuzaforfagun/stripe-marchant-sandbox/internal/refunds"
 )
 
 // Orders is the order domain the handlers need.
 type Orders interface {
 	Get(ctx context.Context, id string) (orders.Order, error)
 	Create(ctx context.Context, q db.DBTX, in orders.NewOrder) (orders.Order, error)
+}
+
+// Disputes is the dispute domain as GET /orders/{id} needs it.
+type Disputes interface {
+	ForOrder(ctx context.Context, orderID string) (*disputes.Dispute, error)
+}
+
+// orderView is an order with its refunds and its latest dispute (plans/08). A dispute does not
+// change the order's status; it is shown here instead. dispute is null when there is none.
+type orderView struct {
+	orders.Order
+	RefundedAmount int64             `json:"refunded_amount"`
+	Refunds        []refunds.Listed  `json:"refunds"`
+	Dispute        *disputes.Dispute `json:"dispute"`
 }
 
 type createOrderRequest struct {
@@ -47,7 +63,16 @@ func registerOrderRoutes(r *gin.Engine, d Deps, log *slog.Logger) {
 			serverError(c, log, err)
 			return
 		}
-		c.JSON(http.StatusOK, o)
+		v := orderView{Order: o}
+		if v.RefundedAmount, v.Refunds, err = d.Refunds.ForOrder(c.Request.Context(), o.ID); err != nil {
+			serverError(c, log, err)
+			return
+		}
+		if v.Dispute, err = d.Disputes.ForOrder(c.Request.Context(), o.ID); err != nil {
+			serverError(c, log, err)
+			return
+		}
+		c.JSON(http.StatusOK, v)
 	})
 
 	r.POST("/orders", func(c *gin.Context) {

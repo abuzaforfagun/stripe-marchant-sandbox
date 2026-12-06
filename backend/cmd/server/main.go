@@ -12,6 +12,7 @@ import (
 
 	"github.com/abuzaforfagun/stripe-marchant-sandbox/internal/config"
 	"github.com/abuzaforfagun/stripe-marchant-sandbox/internal/db"
+	"github.com/abuzaforfagun/stripe-marchant-sandbox/internal/disputes"
 	"github.com/abuzaforfagun/stripe-marchant-sandbox/internal/fulfilment"
 	apihttp "github.com/abuzaforfagun/stripe-marchant-sandbox/internal/http"
 	"github.com/abuzaforfagun/stripe-marchant-sandbox/internal/idempotency"
@@ -20,6 +21,7 @@ import (
 	"github.com/abuzaforfagun/stripe-marchant-sandbox/internal/outbox"
 	"github.com/abuzaforfagun/stripe-marchant-sandbox/internal/payments"
 	"github.com/abuzaforfagun/stripe-marchant-sandbox/internal/products"
+	"github.com/abuzaforfagun/stripe-marchant-sandbox/internal/refunds"
 	"github.com/abuzaforfagun/stripe-marchant-sandbox/internal/webhooks"
 )
 
@@ -53,7 +55,10 @@ func run(log *slog.Logger) error {
 	// Short Stripe timeout: /pay holds the order row lock while it calls Stripe.
 	// The webhook handler also holds the order lock while it fetches the PaymentIntent.
 	gateway := payments.NewStripeGateway(cfg.StripeSecretKey, 10*time.Second)
-	paymentsSvc := payments.NewService(pool, ordersRepo, gateway, ledger.NewRepo(pool), outbox.NewStore())
+	ledgerRepo := ledger.NewRepo(pool)
+	paymentsSvc := payments.NewService(pool, ordersRepo, gateway, ledgerRepo, outbox.NewStore())
+	refundsSvc := refunds.NewService(pool, ordersRepo, gateway, ledgerRepo, log)
+	disputesSvc := disputes.NewService(pool, ordersRepo, gateway, ledgerRepo)
 
 	// The outbox worker fulfils paid orders after their transaction commits. On shutdown it
 	// stops with ctx; a message in progress rolls back and stays pending.
@@ -66,15 +71,25 @@ func run(log *slog.Logger) error {
 		log.Info("outbox worker started")
 		worker.Run(ctx)
 	}()
+	// The refund sweeper finishes refunds whose Stripe answer was lost (plans/08).
+	sweeperDone := make(chan struct{})
+	go func() {
+		defer close(sweeperDone)
+		log.Info("refund sweeper started")
+		refundsSvc.RunSweeper(ctx, time.Minute)
+	}()
 	defer func() {
 		stop()
 		<-workerDone
+		<-sweeperDone
 	}()
 	deps := apihttp.Deps{
 		Products:             productsRepo,
 		Orders:               ordersRepo,
 		Payments:             paymentsSvc,
-		Webhooks:             webhooks.NewProcessor(pool, cfg.StripeWebhookSecret, paymentsSvc),
+		Refunds:              refundsSvc,
+		Disputes:             disputesSvc,
+		Webhooks:             webhooks.NewProcessor(pool, cfg.StripeWebhookSecret, paymentsSvc, refundsSvc, disputesSvc),
 		Idem:                 idem,
 		StripePublishableKey: cfg.StripePublishableKey,
 	}

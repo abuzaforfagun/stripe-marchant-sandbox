@@ -2,7 +2,7 @@
 
 A learning project for the Stripe payment lifecycle, built as a Go API (a React app comes later). Correctness comes first: money is stored safely, and a double charge or double fulfilment must be impossible.
 
-> **Status:** milestone M1 is done (features 01-04). Feature 05 adds Stripe PaymentIntents (`POST /orders/:id/pay`), feature 06 adds Stripe webhooks (`POST /webhooks/stripe`), which mark orders paid, and feature 07 books each payment in a double-entry ledger and fulfils the order exactly once. Refunds and disputes (08) are next.
+> **Status:** milestone M1 is done (features 01-04). Feature 05 adds Stripe PaymentIntents (`POST /orders/:id/pay`), feature 06 adds Stripe webhooks (`POST /webhooks/stripe`), which mark orders paid, feature 07 books each payment in a double-entry ledger and fulfils the order exactly once, and feature 08 adds refunds (`POST /orders/:id/refund`) and records disputes. Reconciliation (09) is next.
 
 ## What it will do
 
@@ -32,8 +32,9 @@ The API listens on **http://localhost:8081** (set `BACKEND_PORT` to change it). 
 | `GET /readyz` | Readiness: the database is reachable |
 | `GET /products` | List products (`limit` 1-100, default 50; `offset`) |
 | `POST /orders` | Create an order; needs an `Idempotency-Key` header (a UUID) |
-| `GET /orders/:id` | Get one order with its items; `fulfilled_at` is set once the order has been fulfilled |
+| `GET /orders/:id` | Get one order with its items; `fulfilled_at` is set once the order has been fulfilled. Also `refunded_amount`, `refunds[]` and `dispute` (null when none) |
 | `POST /orders/:id/pay` | Start or resume payment; needs an `Idempotency-Key` header. Returns `{client_secret, publishable_key}` |
+| `POST /orders/:id/refund` | Refund part or all of a paid order; needs an `Idempotency-Key` header. Body `{"amount": 1500, "reason": "requested_by_customer"}`, both optional. Returns `202 {id, status, amount, currency}` |
 | `POST /webhooks/stripe` | Stripe events; called by Stripe, needs a valid `Stripe-Signature` header |
 
 `POST /orders` takes product IDs and quantities; prices and totals come from the database. Sending the same `Idempotency-Key` again returns the first response unchanged; reusing it with a different body is a `422`, and a retry while the first request is still running is a `409`. Errors are RFC 7807 problem JSON.
@@ -47,6 +48,10 @@ stripe payment_intents confirm pi_... --payment-method pm_card_visa --return-url
 Stripe keys must be test-mode keys; the API refuses to start with live keys or without them (or without `STRIPE_WEBHOOK_SECRET`).
 
 `POST /webhooks/stripe` is how payment state changes. It checks the signature on the raw body (`400` if bad), stores each event once by its Stripe event id, and processes it in one transaction. For PaymentIntent events it fetches the PaymentIntent from Stripe and applies its current status, so replays and out-of-order events change nothing. On success the order becomes `paid`, and the same transaction books the payment in the ledger and queues the order for fulfilment (see below). A declined card leaves the PaymentIntent payable (the decline message is kept as `last_error`); only a canceled one lets `/pay` start a new attempt. Events that fail a safety check (for example an amount mismatch) are stored as `flagged` and change nothing. Locally, `docker compose --profile dev up -d stripe-cli` forwards Stripe's test webhooks to the API; after confirming a payment as above, `GET /orders/:id` shows it `paid`.
+
+`POST /orders/:id/refund` refunds a `paid` or `partially_refunded` order. `amount` is in minor units (default: everything left); the currency always comes from the payment, and `reason` is one of `requested_by_customer` (default), `duplicate` or `fraudulent`. The total refunded can never exceed the payment, even under concurrent requests: a `409` says how much is left. A refund is also refused (`409`) while the payment has an open or lost dispute, or if Stripe rejects it (the response names Stripe's code, and the amount is free again). If Stripe's answer is lost, the API still returns `202` with `status: pending`, and a background sweeper finishes the refund within a few minutes without refunding twice. The order moves `paid` -> `partially_refunded` -> `refunded`, and back if a refund fails later. Refunds made in the Stripe Dashboard are picked up from webhooks too.
+
+Disputes are opened by the customer's bank, not by us. Webhooks save them and book the money they move; `GET /orders/:id` shows the latest one under `dispute`. Respond to a dispute in the Stripe Dashboard (in test mode, the evidence text `winning_evidence` or `losing_evidence` decides it).
 
 ## Payment flow
 
@@ -88,7 +93,7 @@ Why it cannot charge twice:
 - **Each webhook event is processed once:** the Stripe event id is a primary key, and the order is marked paid with a conditional update, so a replayed success cannot pay twice.
 - **Booked and fulfilled once:** the ledger journal and the outbox row are written in the same transaction that marks the order paid, and unique keys allow one of each per payment or order. The `fulfilments` table allows one row per order, however often the worker runs.
 
-Not built yet: refunds (08), reconciliation (09) and the React checkout (11). The edge cases are listed in [plans/05-payment-intents.md](plans/05-payment-intents.md#implementation-notes), [plans/06-webhooks.md](plans/06-webhooks.md#implementation-notes) and [plans/07-ledger-and-fulfilment.md](plans/07-ledger-and-fulfilment.md#implementation-notes).
+Not built yet: reconciliation (09) and the React checkout (11). The edge cases are listed in [plans/05-payment-intents.md](plans/05-payment-intents.md#implementation-notes), [plans/06-webhooks.md](plans/06-webhooks.md#implementation-notes), [plans/07-ledger-and-fulfilment.md](plans/07-ledger-and-fulfilment.md#implementation-notes) and [plans/08-refunds-and-disputes.md](plans/08-refunds-and-disputes.md#implementation-notes).
 
 ## Webhook flow
 
@@ -119,6 +124,9 @@ Stripe                         API                                   Postgres
   |                              |   succeeded? order -> paid -------->| WHERE status = 'awaiting_payment'
   |                              |     + ledger journal -------------->| one per payment (unique)
   |                              |     + outbox row order.paid ------->| one per order (unique)
+  |                              | refund.* / charge.refunded /        |
+  |                              | charge.dispute.*: same pattern, see |
+  |                              |   "Refunds and disputes" below      |
   |                              | other types: ignored                |
   |                              | UPDATE stripe_events status,        |
   |                              |   processed_at -------------------->|
@@ -133,8 +141,8 @@ Each stored event ends in one status:
 
 | Status | Meaning |
 |---|---|
-| `processed` | Our payment now matches Stripe (also for replays and late events, which change nothing) |
-| `ignored` | Not ours (e.g. a PaymentIntent from `stripe trigger`) or a type we don't handle yet |
+| `processed` | Our payment, refund or dispute now matches Stripe (also for replays and late events, which change nothing) |
+| `ignored` | Not ours (e.g. a PaymentIntent from `stripe trigger`) or a type we don't handle |
 | `flagged` | A safety check failed, such as an amount mismatch. Nothing changed; `error` says why |
 
 Why replays and out-of-order events are harmless:
@@ -190,6 +198,93 @@ Why an order is fulfilled once:
 
 Work outside the database, like a real email, can't join the transaction. A real integration would pass the order id to its provider as an idempotency key.
 
+## Refunds and disputes
+
+A refund request runs in three short steps, so no lock is held while Stripe is called:
+
+```
+Client                         API                                   Stripe
+  | POST /orders/:id/refund (K)  |                                     |
+  |----------------------------->| tx 1: lock order, then payment      |
+  |                              |   paid? no open dispute? amount     |
+  |                              |   <= what is left? else 409         |
+  |                              |   insert refund pending, commit     | (holds back its amount)
+  |                              | create refund --------------------->| key refund:{refund_id}
+  |                              | tx 2: lock order, payment, refund   |
+  |                              |   save Stripe id, apply its status: |
+  |                              |   succeeded -> ledger journal,      |
+  |                              |   order partially_refunded/refunded |
+  |                              |   save the response for K, commit   |
+  |<-- 202 {id, status, ...} ----|                                     |
+```
+
+Why a payment cannot be refunded twice or too much:
+
+- **A pending refund holds back its amount,** and the check runs under the order and payment locks, so concurrent requests queue and the second sees what the first reserved.
+- **A database trigger backs this up:** the active refunds of a payment can never add up to more than the payment, even if the code check were skipped.
+- **Retries reuse the same refund:** the refund id is derived from the order and the `Idempotency-Key`, and the Stripe key from the refund id.
+- **A lost Stripe answer is never marked failed:** the refund stays `pending` (still holding its amount). Every minute the sweeper looks for it at Stripe by `metadata.refund_id` before creating it again, which stays safe after Stripe forgets idempotency keys (24 hours).
+- **One function changes refunds** (`refunds.Apply`, used by the API, webhooks and the sweeper). Each refund is booked once (`refund_succeeded`) and, if it fails after succeeding, reversed once (`refund_reversed`). The order status is worked out from all succeeded refunds every time, so event order doesn't matter.
+
+A refund's status can change after the request, for example when Stripe finishes it, it fails later, or someone refunds in the Stripe Dashboard. Four paths can update a refund, and all of them end in `refunds.Apply`:
+
+```
+POST /orders/:id/refund ...... refunds.Create ...............+
+  reserve pending, call Stripe, then apply its answer         |
+                                                              |
+refund.* webhook ............. refunds.Sync .................+
+  fetch the refund from Stripe; find our row by Stripe id     |
+  or metadata.refund_id, else insert it (source dashboard)    |
+                                                              |
+charge.refunded webhook ...... refunds.SyncPaymentIntent ....+
+  list the payment's refunds at Stripe, Sync each one         |
+  (catches refunds whose refund.* events were missed)         |
+                                                              |
+sweeper, every minute ........ refunds.RetryStuck ...........+
+  refunds pending > 2 min: look for them at Stripe by         |
+  metadata.refund_id, create only if not found                |
+                                                              v
+                       lock order -> payment -> refund (always this order)
+                                                              |
+                                                              v
+refunds.Apply
+  checks: same PaymentIntent, amount, currency, Stripe id, refund_id,
+    and an allowed move (pending/requires_action -> anything,
+    succeeded -> failed only, failed/canceled are final)
+  a check fails? flagged, nothing changes
+  UPDATE refunds SET status WHERE status = <old>   (replays: no-op)
+  -> succeeded: journal refund_succeeded  (one per refund, unique)
+  succeeded -> failed: journal refund_reversed (one per refund, unique)
+  order -> paid / partially_refunded / refunded, from the sum of
+    all succeeded refunds
+```
+
+Disputes go through the same webhook pattern: the dispute is fetched from Stripe under the order and payment locks and saved, and each of its Stripe balance transactions is booked once, keyed by its id: money taken (`dispute_funds_withdrawn`: debit `dispute_losses` and `stripe_fees`, credit `stripe_receivable`) and money returned after a win (`dispute_funds_reinstated`, the opposite). Amounts and fees are copied from Stripe, never computed. A dispute never leaves `won`, `lost`, `warning_closed` or `prevented`. While a dispute is open, the payment cannot be refunded.
+
+```
+Stripe                         API                                   Postgres
+  | charge.dispute.* event       |                                     |
+  |----------------------------->| verify, store event once (as above) |
+  |                              | find payment by PI id ------------->| none: ignored
+  |                              | lock order, then payment ---------->|
+  |<---- GET dispute ------------|   fetch current state from Stripe   |
+  |----- dispute + balance txns->|   (payload is never used)           |
+  |                              | lock dispute row ------------------>|
+  |                              | payment, amount, currency match?    |
+  |                              |   final status changing? flagged    |
+  |                              | insert or update dispute ---------->| update only WHERE status
+  |                              |                                     |   is not final
+  |                              | for each balance transaction:       |
+  |                              |   insert journal ------------------>| ON CONFLICT (txn id)
+  |                              |   withdrawn: debit dispute_losses   |   DO NOTHING: once each
+  |                              |     + stripe_fees, credit receivable|
+  |                              |   reinstated: the opposite          |
+  |                              | COMMIT ---------------------------->|
+  |<---- 200 --------------------|                                     |
+```
+
+Try it in test mode: pay with `pm_card_visa` and refund; pay with `pm_card_refundFail` to see a refund succeed and then fail; pay with `pm_card_createDispute` (or `pm_card_createDisputeInquiry`) to get a dispute.
+
 ## Commands
 
 Run from the repo root.
@@ -219,7 +314,7 @@ backend/     Go API (module github.com/abuzaforfagun/stripe-marchant-sandbox)
   cmd/server   the API: gin, JSON logs, graceful shutdown
   cmd/migrate  applies migrations, then exits
   internal/    config, db, http, products, orders, idempotency, payments, webhooks,
-               ledger, outbox, fulfilment
+               ledger, outbox, fulfilment, refunds, disputes
   migrations/  SQL migrations (the schema documentation)
   seed/        sample products for local development
 frontend/    React + Vite app (arrives in feature 11)
@@ -230,7 +325,7 @@ plans/       the feature plans; start with 00-master-plan.md
 - **Migrations** are embedded in the binary and run with golang-migrate. A committed migration is never edited; changes go in a new one.
 - **Config** comes from environment variables and fails fast when a required one is missing.
 - **One package per domain concept** under `internal/`; in `internal/http`, one file per resource.
-- **Stripe** is reached only through `internal/payments` (official `stripe-go` client behind a small interface, faked in tests). Every PaymentIntent create carries a deterministic idempotency key, `pi-create:{order_id}:{attempt}`.
+- **Stripe** is reached only through `internal/payments` (official `stripe-go` client behind a small interface, faked in tests). Every PaymentIntent create carries a deterministic idempotency key, `pi-create:{order_id}:{attempt}`, and every refund create `refund:{refund_id}`.
 
 ## Safety rules
 
@@ -265,7 +360,7 @@ Features are built in order. See [plans/00-master-plan.md](plans/00-master-plan.
 | 05 | [PaymentIntents](plans/05-payment-intents.md) (done) |
 | 06 | [Webhooks](plans/06-webhooks.md) (done) |
 | 07 | [Ledger and fulfilment](plans/07-ledger-and-fulfilment.md) (done) |
-| 08 | [Refunds and disputes](plans/08-refunds-and-disputes.md) |
+| 08 | [Refunds and disputes](plans/08-refunds-and-disputes.md) (done) |
 | 09 | [Reconciliation](plans/09-reconciliation.md) |
 | 10 | [Testing](plans/10-testing.md) |
 | 11 | [React frontend](plans/11-frontend-react.md) |

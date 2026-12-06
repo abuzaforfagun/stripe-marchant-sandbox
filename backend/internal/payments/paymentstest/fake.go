@@ -1,5 +1,6 @@
 // Package paymentstest provides a fake Stripe gateway for tests. Like Stripe, it returns the
-// same PaymentIntent for a repeated idempotency key, and it can simulate a lost response.
+// same PaymentIntent or refund for a repeated idempotency key, and it can simulate a lost
+// response. Refunds and disputes live in refunds.go.
 package paymentstest
 
 import (
@@ -28,10 +29,21 @@ type Gateway struct {
 	// Delay is added to every create, to widen race windows in concurrency tests.
 	Delay   time.Duration
 	failGet error
+
+	refunds      map[string]payments.Refund // by id
+	refundOrder  []string                   // ids in creation order
+	refundByKey  map[string]string          // idempotency key -> refund id
+	refundKeys   []string
+	refundCreate refundBehaviour
+	disputes     map[string]payments.Dispute
 }
 
 func New() *Gateway {
-	return &Gateway{byKey: map[string]payments.Intent{}, byID: map[string]payments.Intent{}}
+	return &Gateway{
+		byKey: map[string]payments.Intent{}, byID: map[string]payments.Intent{},
+		refunds: map[string]payments.Refund{}, refundByKey: map[string]string{},
+		disputes: map[string]payments.Dispute{},
+	}
 }
 
 func (g *Gateway) CreatePaymentIntent(_ context.Context, in payments.CreateIntent) (payments.Intent, error) {

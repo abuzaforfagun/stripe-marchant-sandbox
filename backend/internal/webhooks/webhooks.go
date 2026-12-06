@@ -14,7 +14,9 @@ import (
 	"github.com/stripe/stripe-go/v87/webhook"
 
 	"github.com/abuzaforfagun/stripe-marchant-sandbox/internal/db"
+	"github.com/abuzaforfagun/stripe-marchant-sandbox/internal/disputes"
 	"github.com/abuzaforfagun/stripe-marchant-sandbox/internal/payments"
+	"github.com/abuzaforfagun/stripe-marchant-sandbox/internal/refunds"
 )
 
 // ErrInvalidSignature: the body is not a genuine, recent Stripe event. Nothing was stored.
@@ -37,9 +39,38 @@ var paymentIntentEvents = map[string]bool{
 	"payment_intent.canceled":        true,
 }
 
+// refundEvents name a refund; refunds.Sync fetches it from Stripe. charge.refund.updated is the
+// deprecated twin of refund.updated, still sent for card refunds; handling both is harmless.
+var refundEvents = map[string]bool{
+	"refund.created":        true,
+	"refund.updated":        true,
+	"refund.failed":         true,
+	"charge.refund.updated": true,
+}
+
+// disputeEvents name a dispute; disputes.Sync fetches it from Stripe.
+var disputeEvents = map[string]bool{
+	"charge.dispute.created":          true,
+	"charge.dispute.updated":          true,
+	"charge.dispute.closed":           true,
+	"charge.dispute.funds_withdrawn":  true,
+	"charge.dispute.funds_reinstated": true,
+}
+
 // Payments is the payment domain as webhooks need it.
 type Payments interface {
 	Sync(ctx context.Context, tx db.DBTX, piID string) (payments.SyncResult, error)
+}
+
+// Refunds is the refund domain as webhooks need it.
+type Refunds interface {
+	Sync(ctx context.Context, tx db.DBTX, stripeRefundID string) (refunds.Result, error)
+	SyncPaymentIntent(ctx context.Context, tx db.DBTX, piID string) (refunds.Result, error)
+}
+
+// Disputes is the dispute domain as webhooks need it.
+type Disputes interface {
+	Sync(ctx context.Context, tx db.DBTX, disputeID string) (disputes.Result, error)
 }
 
 // Result describes a handled event, for logging.
@@ -55,10 +86,12 @@ type Processor struct {
 	pool     *sql.DB
 	secret   string
 	payments Payments
+	refunds  Refunds
+	disputes Disputes
 }
 
-func NewProcessor(pool *sql.DB, secret string, p Payments) *Processor {
-	return &Processor{pool: pool, secret: secret, payments: p}
+func NewProcessor(pool *sql.DB, secret string, p Payments, r Refunds, d Disputes) *Processor {
+	return &Processor{pool: pool, secret: secret, payments: p, refunds: r, disputes: d}
 }
 
 // Handle verifies and processes one webhook delivery. payload must be the raw request body.
@@ -91,12 +124,17 @@ func (p *Processor) Handle(ctx context.Context, payload []byte, signature string
 	// until this transaction ends, then sees the conflict (or inserts, if this one rolled back).
 	// An event id is processed once, ever. To run a flagged event again after fixing the data,
 	// delete its row and resend it (`stripe events resend <evt>`).
-	// Never stored: the client secret, billing details (PII) and payment method details.
+	// Never stored: the client secret, billing details (PII), payment method details, and the
+	// personal data in charges (receipt_email, shipping) and dispute evidence.
 	ins, err := tx.ExecContext(ctx,
 		`INSERT INTO stripe_events (id, type, payload)
 		 VALUES ($1, $2, $3::jsonb #- '{data,object,client_secret}'
 		                           #- '{data,object,billing_details}'
-		                           #- '{data,object,payment_method_details}')
+		                           #- '{data,object,payment_method_details}'
+		                           #- '{data,object,receipt_email}'
+		                           #- '{data,object,shipping}'
+		                           #- '{data,object,evidence}'
+		                           #- '{data,previous_attributes,evidence}')
 		 ON CONFLICT (id) DO NOTHING`, ev.ID, string(ev.Type), string(payload))
 	if err != nil {
 		return res, err
@@ -143,9 +181,52 @@ func (p *Processor) dispatch(ctx context.Context, tx *sql.Tx, ev stripe.Event) (
 		default:
 			return StatusFlagged, r.Detail, nil
 		}
+	case refundEvents[string(ev.Type)]:
+		id, _ := ev.Data.Object["id"].(string)
+		if !strings.HasPrefix(id, "re_") && !strings.HasPrefix(id, "pyr_") {
+			return StatusFlagged, fmt.Sprintf("event object id %q is not a refund", id), nil
+		}
+		r, err := p.refunds.Sync(ctx, tx, id)
+		if err != nil {
+			return "", "", err
+		}
+		return eventStatus(string(r.Outcome), r.Detail)
+	case ev.Type == "charge.refunded":
+		// The object is a charge. Its payment_intent only says where to look; every refund of
+		// that PaymentIntent is fetched from Stripe.
+		piID, _ := ev.Data.Object["payment_intent"].(string)
+		if !strings.HasPrefix(piID, "pi_") {
+			return StatusIgnored, "", nil // a charge without a PaymentIntent is not ours
+		}
+		r, err := p.refunds.SyncPaymentIntent(ctx, tx, piID)
+		if err != nil {
+			return "", "", err
+		}
+		return eventStatus(string(r.Outcome), r.Detail)
+	case disputeEvents[string(ev.Type)]:
+		id, _ := ev.Data.Object["id"].(string)
+		if !strings.HasPrefix(id, "du_") && !strings.HasPrefix(id, "dp_") {
+			return StatusFlagged, fmt.Sprintf("event object id %q is not a dispute", id), nil
+		}
+		r, err := p.disputes.Sync(ctx, tx, id)
+		if err != nil {
+			return "", "", err
+		}
+		return eventStatus(string(r.Outcome), r.Detail)
 	default:
-		// Stored for audit only. charge.refunded and charge.dispute.created are handled from
-		// feature 08.
+		// Stored for audit only.
 		return StatusIgnored, "", nil
+	}
+}
+
+// eventStatus maps a refunds or disputes outcome (ok, ignored, flagged) to a stored event status.
+func eventStatus(outcome, detail string) (string, string, error) {
+	switch outcome {
+	case "ok":
+		return StatusProcessed, "", nil
+	case "ignored":
+		return StatusIgnored, "", nil
+	default:
+		return StatusFlagged, detail, nil
 	}
 }

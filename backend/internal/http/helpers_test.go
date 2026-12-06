@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -14,6 +15,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/abuzaforfagun/stripe-marchant-sandbox/internal/disputes"
 	"github.com/abuzaforfagun/stripe-marchant-sandbox/internal/fulfilment"
 	apihttp "github.com/abuzaforfagun/stripe-marchant-sandbox/internal/http"
 	"github.com/abuzaforfagun/stripe-marchant-sandbox/internal/idempotency"
@@ -23,6 +25,7 @@ import (
 	"github.com/abuzaforfagun/stripe-marchant-sandbox/internal/payments"
 	"github.com/abuzaforfagun/stripe-marchant-sandbox/internal/payments/paymentstest"
 	"github.com/abuzaforfagun/stripe-marchant-sandbox/internal/products"
+	"github.com/abuzaforfagun/stripe-marchant-sandbox/internal/refunds"
 	"github.com/abuzaforfagun/stripe-marchant-sandbox/internal/testdb"
 	"github.com/abuzaforfagun/stripe-marchant-sandbox/internal/webhooks"
 )
@@ -44,6 +47,7 @@ type env struct {
 	pool     *sql.DB
 	gw       *paymentstest.Gateway
 	worker   *outbox.Worker
+	refunds  *refunds.Service
 	product  string
 	customer string
 	price    int64
@@ -51,10 +55,15 @@ type env struct {
 
 func newEnv(t *testing.T) *env {
 	t.Helper()
+	return newEnvPrice(t, 1999)
+}
+
+// newEnvPrice is newEnv with a product of the given price, so one-unit orders total price.
+func newEnvPrice(t *testing.T, price int64) *env {
+	t.Helper()
 	pool := testdb.Pool(t)
 	ctx := context.Background()
 	var pid string
-	const price = 1999
 	if err := pool.QueryRowContext(ctx, `INSERT INTO products (name, price_amount, currency) VALUES ('http-test', $1, 'USD') RETURNING id::text`, price).Scan(&pid); err != nil {
 		t.Fatal(err)
 	}
@@ -67,6 +76,9 @@ func newEnv(t *testing.T) *env {
 		pool.ExecContext(ctx, `DELETE FROM outbox WHERE order_id IN (`+mine+`)`, customer)
 		pool.ExecContext(ctx, `DELETE FROM fulfilments WHERE order_id IN (`+mine+`)`, customer)
 		pool.ExecContext(ctx, `DELETE FROM idempotency_keys WHERE scope IN (SELECT 'POST /orders/' || id || '/pay' FROM orders WHERE customer_id = $1)`, customer)
+		pool.ExecContext(ctx, `DELETE FROM idempotency_keys WHERE scope IN (SELECT 'POST /orders/' || id || '/refund' FROM orders WHERE customer_id = $1)`, customer)
+		pool.ExecContext(ctx, `DELETE FROM refunds WHERE order_id IN (`+mine+`)`, customer)
+		pool.ExecContext(ctx, `DELETE FROM disputes WHERE order_id IN (`+mine+`)`, customer)
 		pool.ExecContext(ctx, `DELETE FROM payments WHERE order_id IN (`+mine+`)`, customer)
 		pool.ExecContext(ctx, `DELETE FROM orders WHERE customer_id = $1`, customer)
 		pool.ExecContext(ctx, `DELETE FROM idempotency_keys WHERE scope = $1`, "POST /orders:"+customer)
@@ -75,8 +87,11 @@ func newEnv(t *testing.T) *env {
 	productsRepo := products.NewRepo(pool)
 	ordersRepo := orders.NewRepo(pool, productsRepo)
 	gw := paymentstest.New()
-	paymentsSvc := payments.NewService(pool, ordersRepo, gw, ledger.NewRepo(pool), outbox.NewStore())
+	ledgerRepo := ledger.NewRepo(pool)
+	paymentsSvc := payments.NewService(pool, ordersRepo, gw, ledgerRepo, outbox.NewStore())
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	refundsSvc := refunds.NewService(pool, ordersRepo, gw, ledgerRepo, log)
+	disputesSvc := disputes.NewService(pool, ordersRepo, gw, ledgerRepo)
 	worker := outbox.NewWorker(pool, map[string]outbox.Handler{
 		outbox.TopicOrderPaid: fulfilment.NewHandler(fulfilment.LogEmailSender{Log: log}, log),
 	}, outbox.Config{}, log)
@@ -85,13 +100,15 @@ func newEnv(t *testing.T) *env {
 			Products:             productsRepo,
 			Orders:               ordersRepo,
 			Payments:             paymentsSvc,
-			Webhooks:             webhooks.NewProcessor(pool, testWebhookSecret, paymentsSvc),
+			Refunds:              refundsSvc,
+			Disputes:             disputesSvc,
+			Webhooks:             webhooks.NewProcessor(pool, testWebhookSecret, paymentsSvc, refundsSvc, disputesSvc),
 			Idem:                 idempotency.NewStore(pool, time.Minute),
 			StripePublishableKey: testPublishableKey,
 		})
 	srv := httptest.NewServer(r)
 	t.Cleanup(srv.Close)
-	return &env{srv: srv, pool: pool, gw: gw, worker: worker, product: pid, customer: customer, price: price}
+	return &env{srv: srv, pool: pool, gw: gw, worker: worker, refunds: refundsSvc, product: pid, customer: customer, price: price}
 }
 
 func newServer(t *testing.T) (*httptest.Server, string, int64) {
@@ -112,6 +129,113 @@ func (e *env) createOrder(t *testing.T) string {
 		t.Fatal(err)
 	}
 	return o.ID
+}
+
+// paidOrder creates an order and pays it through the real webhook path. It returns the order
+// and PaymentIntent ids.
+func paidOrder(t *testing.T, e *env) (string, string) {
+	t.Helper()
+	oid, pi := payingOrder(t, e)
+	e.gw.SetStatus(pi, "succeeded", "")
+	send(t, e, newEventID(t, e), "payment_intent.succeeded", pi)
+	return oid, pi
+}
+
+// orderDetail is GET /orders/{id} with what feature 08 adds.
+type orderDetail struct {
+	orders.Order
+	RefundedAmount int64 `json:"refunded_amount"`
+	Refunds        []struct {
+		ID            string  `json:"id"`
+		Status        string  `json:"status"`
+		Amount        int64   `json:"amount"`
+		Source        string  `json:"source"`
+		FailureReason *string `json:"failure_reason"`
+	} `json:"refunds"`
+	Dispute *struct {
+		Status        string     `json:"status"`
+		Amount        int64      `json:"amount"`
+		Reason        string     `json:"reason"`
+		EvidenceDueBy *time.Time `json:"evidence_due_by"`
+	} `json:"dispute"`
+}
+
+func getOrderDetail(t *testing.T, e *env, oid string) orderDetail {
+	t.Helper()
+	resp, err := http.Get(e.srv.URL + "/orders/" + oid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var o orderDetail
+	if err := json.NewDecoder(resp.Body).Decode(&o); err != nil {
+		t.Fatal(err)
+	}
+	return o
+}
+
+// objectEvent is a signed-ready Stripe event whose data.object is the given JSON.
+func objectEvent(evtID, typ, object string) []byte {
+	return fmt.Appendf(nil, `{"id":%q,"object":"event","api_version":"2020-08-27","created":%d,"livemode":false,"type":%q,
+		"data":{"object":%s}}`, evtID, time.Now().Unix(), typ, object)
+}
+
+// sendObject signs and delivers an event for a Stripe object and requires a 200.
+func sendObject(t *testing.T, e *env, typ, object string) string {
+	t.Helper()
+	evt := newEventID(t, e)
+	body := objectEvent(evt, typ, object)
+	if code, b := deliver(t, e, body, signature(body, testWebhookSecret, time.Now())); code != http.StatusOK {
+		t.Fatalf("deliver %s: %d %s", typ, code, b)
+	}
+	return evt
+}
+
+func eventStatus(t *testing.T, e *env, evtID string) (status string, detail sql.NullString) {
+	t.Helper()
+	if err := e.pool.QueryRow(`SELECT status, error FROM stripe_events WHERE id = $1`, evtID).Scan(&status, &detail); err != nil {
+		t.Fatal(err)
+	}
+	return status, detail
+}
+
+// checkQueries runs the ledger and refund check queries and fails if any of them reports one
+// of the given orders (other packages' tests may share the database).
+func checkQueries(t *testing.T, e *env, oids ...string) {
+	t.Helper()
+	im, err := ledger.NewRepo(e.pool).Imbalances(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	mine := map[string]bool{}
+	for _, oid := range oids {
+		mine[oid] = true
+		rows, err := e.pool.Query(`SELECT id::text FROM payments WHERE order_id = $1
+			UNION ALL SELECT id::text FROM refunds WHERE order_id = $1
+			UNION ALL SELECT id::text FROM ledger_journals WHERE order_id = $1`, oid)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for rows.Next() {
+			var id string
+			rows.Scan(&id)
+			mine[id] = true
+		}
+		rows.Close()
+	}
+	for name, ids := range map[string][]string{
+		"unbalanced journals":         im.UnbalancedJournals,
+		"payments without journal":    im.PaymentsWithoutJournal,
+		"over-refunded payments":      im.OverRefundedPayments,
+		"refunds with wrong journals": im.RefundsWithWrongJournals,
+		"orders with wrong status":    im.OrdersWithWrongRefundStatus,
+	} {
+		for _, id := range ids {
+			if mine[id] {
+				t.Errorf("check query %q reports %s", name, id)
+			}
+		}
+	}
 }
 
 func post(t *testing.T, srv *httptest.Server, key, body string) (*http.Response, []byte) {

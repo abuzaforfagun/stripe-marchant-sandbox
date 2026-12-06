@@ -69,11 +69,108 @@ func toIntent(pi *stripe.PaymentIntent) Intent {
 	}
 }
 
+func (g *StripeGateway) CreateRefund(ctx context.Context, in CreateRefund) (Refund, error) {
+	ctx, cancel := context.WithTimeout(ctx, g.timeout)
+	defer cancel()
+	params := &stripe.RefundCreateParams{
+		PaymentIntent: stripe.String(in.PaymentIntentID),
+		Amount:        stripe.Int64(in.Amount),
+		Reason:        stripe.String(in.Reason),
+	}
+	params.AddMetadata("refund_id", in.RefundID)
+	params.AddMetadata("order_id", in.OrderID)
+	params.SetIdempotencyKey(RefundIdempotencyKey(in.RefundID))
+	r, err := g.sc.V1Refunds.Create(ctx, params)
+	if err != nil {
+		return Refund{}, safeError("create refund", err)
+	}
+	return toRefund(r), nil
+}
+
+func (g *StripeGateway) GetRefund(ctx context.Context, id string) (Refund, error) {
+	ctx, cancel := context.WithTimeout(ctx, g.timeout)
+	defer cancel()
+	r, err := g.sc.V1Refunds.Retrieve(ctx, id, &stripe.RefundRetrieveParams{})
+	if err != nil {
+		return Refund{}, safeError("retrieve refund "+id, err)
+	}
+	return toRefund(r), nil
+}
+
+func (g *StripeGateway) ListRefunds(ctx context.Context, piID string) ([]Refund, error) {
+	ctx, cancel := context.WithTimeout(ctx, g.timeout)
+	defer cancel()
+	var out []Refund
+	for r, err := range g.sc.V1Refunds.List(ctx, &stripe.RefundListParams{PaymentIntent: stripe.String(piID)}).All(ctx) {
+		if err != nil {
+			return nil, safeError("list refunds of "+piID, err)
+		}
+		out = append(out, toRefund(r))
+	}
+	return out, nil
+}
+
+// GetDispute retrieves a dispute. Its balance_transactions are always included in full (the
+// field is not expandable), so no expand is needed.
+func (g *StripeGateway) GetDispute(ctx context.Context, id string) (Dispute, error) {
+	ctx, cancel := context.WithTimeout(ctx, g.timeout)
+	defer cancel()
+	d, err := g.sc.V1Disputes.Retrieve(ctx, id, &stripe.DisputeRetrieveParams{})
+	if err != nil {
+		return Dispute{}, safeError("retrieve dispute "+id, err)
+	}
+	out := Dispute{
+		ID:       d.ID,
+		Amount:   d.Amount,
+		Currency: strings.ToUpper(string(d.Currency)),
+		Reason:   string(d.Reason),
+		Status:   string(d.Status),
+	}
+	if d.PaymentIntent != nil {
+		out.PaymentIntentID = d.PaymentIntent.ID
+	}
+	if d.EvidenceDetails != nil && d.EvidenceDetails.DueBy > 0 {
+		due := time.Unix(d.EvidenceDetails.DueBy, 0).UTC()
+		out.EvidenceDueBy = &due
+	}
+	for _, bt := range d.BalanceTransactions {
+		if bt == nil {
+			continue
+		}
+		out.BalanceTransactions = append(out.BalanceTransactions, BalanceTransaction{
+			ID: bt.ID, Amount: bt.Amount, Fee: bt.Fee, Net: bt.Net, Currency: strings.ToUpper(string(bt.Currency)),
+		})
+	}
+	return out, nil
+}
+
+func toRefund(r *stripe.Refund) Refund {
+	out := Refund{
+		ID:            r.ID,
+		Amount:        r.Amount,
+		Currency:      strings.ToUpper(string(r.Currency)),
+		Status:        string(r.Status),
+		Reason:        string(r.Reason),
+		FailureReason: string(r.FailureReason),
+		RefundID:      r.Metadata["refund_id"],
+	}
+	if r.PaymentIntent != nil {
+		out.PaymentIntentID = r.PaymentIntent.ID
+	}
+	return out
+}
+
 // safeError returns an ErrGateway error that is safe to log. It never wraps a *stripe.Error:
 // its Error() is the whole error as JSON, which can embed the PaymentIntent and its client secret.
+// A 4xx answer, other than an idempotency conflict, becomes a *RejectedError: Stripe certainly
+// did not carry out the request. Anything else (network error, timeout, 5xx, 409) is unknown.
 func safeError(op string, err error) error {
 	var se *stripe.Error
 	if errors.As(err, &se) {
+		if se.HTTPStatusCode >= 400 && se.HTTPStatusCode < 500 && se.HTTPStatusCode != 409 &&
+			se.Type != stripe.ErrorTypeIdempotency {
+			return &RejectedError{Op: op, Code: string(se.Code), RequestID: se.RequestID, Msg: se.Msg}
+		}
 		return fmt.Errorf("%w: %s: %s %s (request %s): %s", ErrGateway, op, se.Type, se.Code, se.RequestID, se.Msg)
 	}
 	return fmt.Errorf("%w: %s: %v", ErrGateway, op, err) // network or timeout: no Stripe payload

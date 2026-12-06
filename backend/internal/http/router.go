@@ -21,6 +21,8 @@ type Deps struct {
 	Products Products
 	Orders   Orders
 	Payments Payments
+	Refunds  Refunds
+	Disputes Disputes
 	Webhooks Webhooks
 	Idem     Idempotent
 	// StripePublishableKey is returned by /pay so the browser can load Stripe.js.
@@ -53,6 +55,7 @@ func NewRouter(db Pinger, allowedOrigin string, log *slog.Logger, deps Deps) *gi
 	registerProductRoutes(r, deps, log)
 	registerOrderRoutes(r, deps, log)
 	registerPaymentRoutes(r, deps, log)
+	registerRefundRoutes(r, deps, log)
 	registerWebhookRoutes(r, deps, log)
 	return r
 }

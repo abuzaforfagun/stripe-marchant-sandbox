@@ -91,8 +91,8 @@ func TestRecordPaymentSucceededWritesOneBalancedPair(t *testing.T) {
 	// A second booking of the same payment is refused by the database.
 	err = record(ctx, pool, r, p)
 	var pqErr *pq.Error
-	if !errors.As(err, &pqErr) || pqErr.Constraint != "uq_ledger_journals_kind_payment" {
-		t.Fatalf("second booking: want uq_ledger_journals_kind_payment, got %v", err)
+	if !errors.As(err, &pqErr) || pqErr.Constraint != "uq_ledger_journals_payment_succeeded" {
+		t.Fatalf("second booking: want uq_ledger_journals_payment_succeeded, got %v", err)
 	}
 
 	im, err := r.Imbalances(ctx)

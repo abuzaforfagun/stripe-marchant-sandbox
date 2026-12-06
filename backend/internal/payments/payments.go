@@ -9,6 +9,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/abuzaforfagun/stripe-marchant-sandbox/internal/db"
 	"github.com/abuzaforfagun/stripe-marchant-sandbox/internal/ledger"
@@ -20,7 +21,26 @@ var (
 	ErrGateway    = errors.New("payment provider request failed")
 	// ErrSuperseded: a replayed request's PaymentIntent is no longer the order's live payment.
 	ErrSuperseded = errors.New("payment intent is no longer the order's live payment")
+	// ErrRejected: Stripe answered and certainly did not do what was asked (a 4xx other than an
+	// idempotency conflict). It always comes wrapped in a *RejectedError, which is also an
+	// ErrGateway. Any other gateway error means the outcome is unknown.
+	ErrRejected = errors.New("payment provider rejected the request")
 )
+
+// RejectedError is a request Stripe refused. Code is Stripe's error code (e.g.
+// charge_already_refunded), safe to store and show.
+type RejectedError struct {
+	Op        string
+	Code      string
+	RequestID string
+	Msg       string
+}
+
+func (e *RejectedError) Error() string {
+	return fmt.Sprintf("%v: %s: %s (request %s): %s", ErrRejected, e.Op, e.Code, e.RequestID, e.Msg)
+}
+
+func (e *RejectedError) Is(target error) bool { return target == ErrRejected || target == ErrGateway }
 
 // Intent is the part of a Stripe PaymentIntent we use. ClientSecret goes to the browser and is
 // never stored or logged. Currency is upper case, as in our database.
@@ -47,6 +67,65 @@ type Gateway interface {
 	// CreatePaymentIntent must send IdempotencyKey(in.OrderID, in.Attempt) to Stripe.
 	CreatePaymentIntent(ctx context.Context, in CreateIntent) (Intent, error)
 	GetPaymentIntent(ctx context.Context, id string) (Intent, error)
+
+	// CreateRefund must send RefundIdempotencyKey(in.RefundID) to Stripe.
+	CreateRefund(ctx context.Context, in CreateRefund) (Refund, error)
+	GetRefund(ctx context.Context, id string) (Refund, error)
+	// ListRefunds returns every refund of a PaymentIntent.
+	ListRefunds(ctx context.Context, piID string) ([]Refund, error)
+	// GetDispute returns a dispute with its balance transactions.
+	GetDispute(ctx context.Context, id string) (Dispute, error)
+}
+
+// Refund is the part of a Stripe refund we use. Currency is upper case.
+type Refund struct {
+	ID              string
+	PaymentIntentID string
+	Amount          int64
+	Currency        string
+	Status          string
+	Reason          string
+	// FailureReason is Stripe's failure_reason (e.g. lost_or_stolen_card), empty when none.
+	FailureReason string
+	// RefundID is metadata.refund_id: our refunds row id, empty for a refund made outside our API.
+	RefundID string
+}
+
+// CreateRefund describes a refund to create. Amount is checked against our payment row first;
+// the currency is the PaymentIntent's.
+type CreateRefund struct {
+	RefundID        string
+	OrderID         string
+	PaymentIntentID string
+	Amount          int64
+	Reason          string
+}
+
+// RefundIdempotencyKey is the deterministic Stripe Idempotency-Key for creating a refund.
+func RefundIdempotencyKey(refundID string) string { return "refund:" + refundID }
+
+// Dispute is the part of a Stripe dispute we use. Currency is upper case.
+type Dispute struct {
+	ID              string
+	PaymentIntentID string
+	Amount          int64
+	Currency        string
+	Reason          string
+	Status          string
+	EvidenceDueBy   *time.Time
+	// BalanceTransactions moved money for the dispute: one when funds are withdrawn, another
+	// when they are reinstated.
+	BalanceTransactions []BalanceTransaction
+}
+
+// BalanceTransaction is a Stripe balance transaction. Amount is signed (negative when money
+// left our balance); Fee is what Stripe charged (negative when given back); Net = Amount - Fee.
+type BalanceTransaction struct {
+	ID       string
+	Amount   int64
+	Fee      int64
+	Net      int64
+	Currency string
 }
 
 // IdempotencyKey is the deterministic Stripe Idempotency-Key for creating an order's

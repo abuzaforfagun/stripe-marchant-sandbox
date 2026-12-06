@@ -225,6 +225,25 @@ func (r *Repo) MarkPaid(ctx context.Context, q db.DBTX, id string) error {
 	return nil
 }
 
+// CanRefund reports whether a refund may be started for the order.
+func (p Payable) CanRefund() bool { return p.Status == "paid" || p.Status == "partially_refunded" }
+
+// SetRefundStatus moves a paid order to status (paid, partially_refunded or refunded), which the
+// caller works out from the order's succeeded refunds. The update is conditional: it changes
+// nothing unless the order is in one of those three statuses and not already at status, so it
+// is safe to run after every refund change, in any order.
+func (r *Repo) SetRefundStatus(ctx context.Context, q db.DBTX, id, status string) error {
+	switch status {
+	case "paid", "partially_refunded", "refunded":
+	default:
+		return fmt.Errorf("order %s: %q is not a refund status", id, status)
+	}
+	_, err := q.ExecContext(ctx,
+		`UPDATE orders SET status = $2, version = version + 1
+		 WHERE id = $1::uuid AND status IN ('paid','partially_refunded','refunded') AND status <> $2`, id, status)
+	return err
+}
+
 // Get returns an order with its items. The payment status is derived from the order, which the
 // payment webhook (feature 06) moves to paid. FulfilledAt is set once the outbox worker has
 // fulfilled the order (feature 07).

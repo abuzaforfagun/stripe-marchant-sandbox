@@ -7,6 +7,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 
@@ -341,7 +342,7 @@ func TestLedgerConstraints(t *testing.T) {
 		t.Fatalf("balanced journal: %v", err)
 	}
 	// One payment_succeeded journal per payment: the guard against booking a payment twice.
-	wantConstraint(t, postJournal(ctx, pool, order, paid, debit, credit), "uq_ledger_journals_kind_payment")
+	wantConstraint(t, postJournal(ctx, pool, order, paid, debit, credit), "uq_ledger_journals_payment_succeeded")
 
 	// Checked at commit: debits must equal credits, with at least two entries.
 	wantConstraint(t, postJournal(ctx, pool, order, other, debit, line{"revenue", "credit", 900, "USD"}), "ck_ledger_journals_balanced")
@@ -419,4 +420,173 @@ func TestOutboxAndFulfilmentConstraints(t *testing.T) {
 	}
 	// One fulfilment per order, however often the outbox message runs.
 	wantConstraint(t, fulfil(), "uq_fulfilments_order")
+}
+
+func TestRefundConstraints(t *testing.T) {
+	pool := testPool(t)
+	ctx := context.Background()
+	order := newOrder(t, pool, "USD")
+	payment := newPayment(t, pool, order, 1, "succeeded") // amount 1000
+	t.Cleanup(func() {
+		if err := testdb.PurgeLedger(ctx, pool, `SELECT $1::uuid`, order); err != nil {
+			t.Errorf("purge ledger: %v", err)
+		}
+		pool.ExecContext(ctx, `DELETE FROM refunds WHERE order_id = $1`, order)
+	})
+	insert := func(q interface {
+		QueryRowContext(context.Context, string, ...any) *sql.Row
+	}, amount int64, status string) (string, error) {
+		var id string
+		err := q.QueryRowContext(ctx,
+			`INSERT INTO refunds (order_id, payment_id, amount, currency, reason, status, source)
+			 VALUES ($1, $2, $3, 'USD', 'requested_by_customer', $4, 'api') RETURNING id`,
+			order, payment, amount, status).Scan(&id)
+		return id, err
+	}
+
+	// The safety trigger: active refunds never add up to more than the payment, even when rows
+	// are written directly, skipping the service's own check.
+	if _, err := insert(pool, 600, "pending"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := insert(pool, 300, "succeeded"); err != nil {
+		t.Fatal(err)
+	}
+	_, err := insert(pool, 200, "pending")
+	wantConstraint(t, err, "ck_refunds_not_over_payment")
+	failed, err := insert(pool, 900, "failed") // inactive: holds nothing back
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = pool.ExecContext(ctx, `UPDATE refunds SET status = 'pending' WHERE id = $1`, failed)
+	wantConstraint(t, err, "ck_refunds_not_over_payment")
+
+	// Concurrent writers: the trigger locks the payment, so the second waits and then fails.
+	if _, err := pool.ExecContext(ctx, `UPDATE refunds SET status = 'failed' WHERE order_id = $1`, order); err != nil {
+		t.Fatal(err)
+	}
+	a, err := pool.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Rollback()
+	if _, err := insert(a, 700, "pending"); err != nil {
+		t.Fatal(err)
+	}
+	second := make(chan error, 1)
+	go func() {
+		_, err := insert(pool, 700, "pending")
+		second <- err
+	}()
+	time.Sleep(200 * time.Millisecond) // let the second writer block on the payment lock
+	if err := a.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	wantConstraint(t, <-second, "ck_refunds_not_over_payment")
+
+	_, err = insert(pool, 0, "failed")
+	wantConstraint(t, err, "ck_refunds_amount_positive")
+	_, err = insert(pool, 1, "refunded")
+	wantConstraint(t, err, "ck_refunds_status")
+	_, err = pool.ExecContext(ctx, `INSERT INTO refunds (order_id, payment_id, amount, currency, status, source)
+		VALUES ($1, $2, 1, 'USD', 'failed', 'dashboard')`, order, payment)
+	wantConstraint(t, err, "ck_refunds_dashboard_has_stripe_id")
+	_, err = pool.ExecContext(ctx, `INSERT INTO refunds (order_id, payment_id, amount, currency, status, source)
+		VALUES ($1, $2, 1, 'EUR', 'failed', 'api')`, order, payment)
+	wantConstraint(t, err, "fk_refunds_payment")
+	for range 2 {
+		_, err = pool.ExecContext(ctx, `INSERT INTO refunds (order_id, payment_id, stripe_refund_id, amount, currency, status, source)
+			VALUES ($1, $2, 're_dupeschematest', 1, 'USD', 'failed', 'dashboard')`, order, payment)
+	}
+	wantConstraint(t, err, "uq_refunds_stripe_refund_id")
+
+	// Refund journals: one per kind and refund, and they must name the refund.
+	refund, err := insert(pool, 1, "failed")
+	if err != nil {
+		t.Fatal(err)
+	}
+	postRefundJournal := func(kind string, refundID any) error {
+		tx, err := pool.BeginTx(ctx, nil)
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
+		var jid string
+		if err := tx.QueryRowContext(ctx,
+			`INSERT INTO ledger_journals (kind, order_id, payment_id, refund_id, currency) VALUES ($1, $2, $3, $4, 'USD') RETURNING id`,
+			kind, order, payment, refundID).Scan(&jid); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO ledger_entries (journal_id, account, direction, amount, currency)
+			VALUES ($1, 'revenue', 'debit', 1, 'USD'), ($1, 'stripe_receivable', 'credit', 1, 'USD')`, jid); err != nil {
+			return err
+		}
+		return tx.Commit()
+	}
+	if err := postRefundJournal("refund_succeeded", refund); err != nil {
+		t.Fatal(err)
+	}
+	wantConstraint(t, postRefundJournal("refund_succeeded", refund), "uq_ledger_journals_kind_refund")
+	wantConstraint(t, postRefundJournal("refund_reversed", nil), "ck_ledger_journals_kind_refs")
+	wantConstraint(t, postRefundJournal("refund_bonus", refund), "ck_ledger_journals_kind")
+}
+
+func TestDisputeConstraints(t *testing.T) {
+	pool := testPool(t)
+	ctx := context.Background()
+	order := newOrder(t, pool, "USD")
+	payment := newPayment(t, pool, order, 1, "succeeded")
+	t.Cleanup(func() {
+		if err := testdb.PurgeLedger(ctx, pool, `SELECT $1::uuid`, order); err != nil {
+			t.Errorf("purge ledger: %v", err)
+		}
+		pool.ExecContext(ctx, `DELETE FROM disputes WHERE order_id = $1`, order)
+	})
+	insert := func(stripeID, status string, closed bool) (string, error) {
+		var id string
+		err := pool.QueryRowContext(ctx,
+			`INSERT INTO disputes (stripe_dispute_id, order_id, payment_id, amount, currency, reason, status, closed_at)
+			 VALUES ($1, $2, $3, 500, 'USD', 'fraudulent', $4, CASE WHEN $5 THEN now() END) RETURNING id`,
+			stripeID, order, payment, status, closed).Scan(&id)
+		return id, err
+	}
+	sid := "du_schematest" + strings.ReplaceAll(uuid.NewString(), "-", "")
+	dispute, err := insert(sid, "needs_response", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = insert(sid, "needs_response", false)
+	wantConstraint(t, err, "uq_disputes_stripe_dispute_id")
+	_, err = insert("du_schematest2"+sid[13:], "won", false)
+	wantConstraint(t, err, "ck_disputes_closed_at_matches_status")
+	_, err = insert("du_schematest3"+sid[13:], "reversed", false)
+	wantConstraint(t, err, "ck_disputes_status")
+	_, err = insert("ch_schematest", "needs_response", false)
+	wantConstraint(t, err, "ck_disputes_stripe_dispute_id_format")
+
+	// Dispute journals: one per Stripe balance transaction.
+	post := func(btID any) error {
+		tx, err := pool.BeginTx(ctx, nil)
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
+		var jid string
+		if err := tx.QueryRowContext(ctx,
+			`INSERT INTO ledger_journals (kind, order_id, payment_id, dispute_id, stripe_balance_transaction_id, currency)
+			 VALUES ('dispute_funds_withdrawn', $1, $2, $3, $4, 'USD') RETURNING id`, order, payment, dispute, btID).Scan(&jid); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO ledger_entries (journal_id, account, direction, amount, currency)
+			VALUES ($1, 'dispute_losses', 'debit', 500, 'USD'), ($1, 'stripe_receivable', 'credit', 500, 'USD')`, jid); err != nil {
+			return err
+		}
+		return tx.Commit()
+	}
+	bt := "txn_schematest" + strings.ReplaceAll(uuid.NewString(), "-", "")
+	if err := post(bt); err != nil {
+		t.Fatal(err)
+	}
+	wantConstraint(t, post(bt), "uq_ledger_journals_stripe_balance_transaction_id")
+	wantConstraint(t, post(nil), "ck_ledger_journals_kind_refs")
 }

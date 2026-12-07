@@ -153,6 +153,7 @@ func (w *Worker) process(ctx context.Context, orderID string) (bool, error) {
 		rec, cancelRec := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer cancelRec()
 		if err := w.recordFailure(rec, w.pool, m, attempts, herr); err != nil {
+			//nolint:errorlint // the record error is wrapped; the handler error is only context
 			return true, fmt.Errorf("outbox: record failure of %s for order %s: %w (handler error: %v)", m.Topic, m.OrderID, err, herr)
 		}
 	} else if err := tx.Commit(); err != nil {

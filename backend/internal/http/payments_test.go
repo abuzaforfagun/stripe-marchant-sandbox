@@ -1,6 +1,7 @@
 package http_test
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -76,6 +77,37 @@ func TestPayReturnsSameIntentAndNeverStoresSecret(t *testing.T) {
 	json.NewDecoder(resp.Body).Decode(&o)
 	if o.Status != "awaiting_payment" {
 		t.Fatalf("order status: want awaiting_payment, got %s", o.Status)
+	}
+}
+
+func TestPayIgnoresAmountSentByClient(t *testing.T) {
+	e := newEnv(t)
+	oid := e.createOrder(t)
+
+	resp, b := postPath(t, e.srv, "/orders/"+oid+"/pay", uuid.NewString(), `{"amount":1,"currency":"eur","total_amount":1}`)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("pay: %d %s", resp.StatusCode, b)
+	}
+
+	var total int64
+	var currency string
+	if err := e.pool.QueryRow(`SELECT total_amount, currency FROM orders WHERE id = $1`, oid).Scan(&total, &currency); err != nil {
+		t.Fatal(err)
+	}
+	var amount int64
+	var payCurrency, pi string
+	if err := e.pool.QueryRow(`SELECT amount, currency, stripe_payment_intent_id FROM payments WHERE order_id = $1`, oid).Scan(&amount, &payCurrency, &pi); err != nil {
+		t.Fatal(err)
+	}
+	if amount != total || payCurrency != currency {
+		t.Fatalf("payment row must copy the order: want %d %s, got %d %s", total, currency, amount, payCurrency)
+	}
+	it, err := e.gw.GetPaymentIntent(context.Background(), pi)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if it.Amount != total || it.Currency != currency {
+		t.Fatalf("PaymentIntent must carry the order amount: want %d %s, got %d %s", total, currency, it.Amount, it.Currency)
 	}
 }
 

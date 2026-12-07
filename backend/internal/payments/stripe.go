@@ -219,5 +219,6 @@ func safeError(op string, err error) error {
 		}
 		return fmt.Errorf("%w: %s: %s %s (request %s): %s", ErrGateway, op, se.Type, se.Code, se.RequestID, se.Msg)
 	}
+	//nolint:errorlint // %v on purpose: the cause is not wrapped, so no caller can match on it
 	return fmt.Errorf("%w: %s: %v", ErrGateway, op, err) // network or timeout: no Stripe payload
 }

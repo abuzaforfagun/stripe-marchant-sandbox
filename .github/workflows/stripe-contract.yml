@@ -1,0 +1,31 @@
+name: Stripe contract tests
+
+# Calls real Stripe test mode, so it is not part of the required CI checks (plans/10-testing.md).
+# It never runs for pull requests: forks cannot read the secret, and Stripe's uptime should not
+# block a merge. Run it by hand from the Actions tab, or wait for the weekly run.
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "0 6 * * 1"
+
+permissions:
+  contents: read
+
+jobs:
+  contract:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: backend/go.mod
+          cache-dependency-path: backend/go.sum
+
+      - name: Contract tests (Stripe test mode)
+        env:
+          # Repository secret: a test-mode key (sk_test_... or rk_test_...). The tests refuse a live key.
+          STRIPE_SECRET_KEY: ${{ secrets.STRIPE_TEST_SECRET_KEY }}
+        run: go test -tags stripe -count=1 -v ./internal/stripetest

@@ -25,7 +25,7 @@ Small fixes (typos, a broken link, a bug in already-approved behaviour) do not n
 
 ```sh
 make hooks        # once per clone: enables the pre-commit hook
-make lint
+make lint         # gofmt, go vet and golangci-lint (install command is in the README)
 make test-race    # needs a C compiler (gcc); use make test if you have none
 ```
 

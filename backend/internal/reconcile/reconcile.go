@@ -155,7 +155,7 @@ func (s *Service) RunLoop(ctx context.Context, every time.Duration) {
 		case <-ctx.Done():
 			return
 		case <-t.C:
-			s.RunAndLog(ctx)
+			_, _ = s.RunAndLog(ctx) // RunAndLog logs its own outcome
 		}
 	}
 }
@@ -219,7 +219,7 @@ func (s *Service) eachPage(ctx context.Context, query string, age time.Duration,
 		for rows.Next() {
 			var id string
 			if err := rows.Scan(&id, &lastAt); err != nil {
-				rows.Close()
+				rows.Close() //nolint:sqlclosecheck // must be closed before the tx runs its next query
 				return err
 			}
 			ids = append(ids, id)

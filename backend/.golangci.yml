@@ -1,0 +1,42 @@
+version: "2"
+
+run:
+  build-tags: [stripe] # also lint the contract tests in internal/stripetest
+
+# Small on purpose (plans/10-testing.md). Each extra linter has a reason:
+#   bodyclose, rowserrcheck, sqlclosecheck: a leaked body or sql.Rows holds a pooled connection,
+#     and a connection that holds a row lock stalls checkout.
+#   noctx: every DB and HTTP call takes a context, so a stuck call cannot hold a transaction.
+#   errorlint: errors are matched with errors.Is / errors.As; we rely on *payments.RejectedError.
+#   forbidigo: everything logs through slog, where the safeError rules apply.
+linters:
+  default: standard # errcheck, govet, ineffassign, staticcheck, unused
+  enable:
+    - bodyclose
+    - rowserrcheck
+    - sqlclosecheck
+    - noctx
+    - errorlint
+    - forbidigo
+  settings:
+    errcheck:
+      # Deferred cleanup whose failure changes nothing: Rollback after Commit, closing a pool or rows.
+      exclude-functions:
+        - (*database/sql.Tx).Rollback
+        - (*database/sql.Rows).Close
+        - (*database/sql.DB).Close
+        - (*github.com/golang-migrate/migrate/v4.Migrate).Close
+    staticcheck:
+      checks: ["all", "-ST1000", "-ST1003", "-ST1016", "-ST1020", "-ST1021", "-ST1022", "-QF1001"] # the defaults, minus QF1001 (De Morgan, style)
+    forbidigo:
+      forbid:
+        - pattern: ^(fmt\.Print(f|ln)?|log\.(Print|Fatal|Panic)(f|ln)?)$
+          msg: log through log/slog
+  exclusions:
+    rules:
+      # The CLIs print their report and usage to stdout/stderr on purpose.
+      - path: cmd/
+        linters: [forbidigo]
+      # Tests may print, and ignore errors from cleanup statements.
+      - path: _test\.go
+        linters: [forbidigo, errcheck, noctx, bodyclose, rowserrcheck, sqlclosecheck]

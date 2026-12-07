@@ -19,11 +19,13 @@ make down
 make logs                # follow backend logs
 make test                # go test ./...
 make vet
+make lint                # gofmt + vet + golangci-lint (.golangci.yml)
+make test-stripe         # contract tests against real Stripe test mode (needs STRIPE_SECRET_KEY)
 make tidy
 make reconcile          # one reconciliation pass in the running backend; prints the report
 ```
 
-CI (`.github/workflows/ci.yml`) runs gofmt, vet, migrations up/down/up and `go test -race` against a Postgres service. DB constraint tests need `TEST_DATABASE_URL` and skip without it. Locally, point it at a separate database (e.g. `marchent_test`, created once with `CREATE DATABASE marchent_test` in the Compose db), never the one a running backend uses: the backend's outbox worker would take the tests' messages.
+CI (`.github/workflows/ci.yml`) runs gofmt, vet, `golangci-lint`, migrations up/down/up, `go test -race` against a Postgres service, and the concurrency tests again with `-count=10`. The contract tests in `internal/stripetest` (build tag `stripe`) call real Stripe test mode, so they are not in CI; `stripe-contract.yml` runs them by hand or weekly. `plans/10-testing.md` maps each invariant to the test that guards it: keep that table current when you add or move a test. DB constraint tests need `TEST_DATABASE_URL` and skip without it. Locally, point it at a separate database (e.g. `marchent_test`, created once with `CREATE DATABASE marchent_test` in the Compose db), never the one a running backend uses: the backend's outbox worker would take the tests' messages.
 
 Single test: `cd backend && go test ./internal/http -run TestName -v`. Concurrency tests should run with `-race`.
 

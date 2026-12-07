@@ -121,6 +121,7 @@ func (p *Processor) Handle(ctx context.Context, payload []byte, signature string
 	ev, err := webhook.ConstructEventWithOptions(payload, signature, p.secret,
 		webhook.ConstructEventOptions{IgnoreAPIVersionMismatch: true})
 	if err != nil {
+		//nolint:errorlint // callers match ErrInvalidSignature; the library's cause is only context
 		return Result{}, fmt.Errorf("%w: %v", ErrInvalidSignature, err)
 	}
 	return p.process(ctx, ev, payload)

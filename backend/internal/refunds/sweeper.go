@@ -37,7 +37,7 @@ func (s *Service) RetryStuck(ctx context.Context) (int, error) {
 	for rows.Next() {
 		var st stuck
 		if err := rows.Scan(&st.id, &st.orderID, &st.paymentID); err != nil {
-			rows.Close()
+			rows.Close() //nolint:sqlclosecheck // must be closed before the tx runs its next query
 			return 0, err
 		}
 		todo = append(todo, st)
@@ -100,6 +100,7 @@ var errOutcomeUnknown = errors.New("refund outcome at Stripe is still unknown")
 func (s *Service) findOrCreate(ctx context.Context, tx db.DBTX, row Row) (Row, error) {
 	list, err := s.gateway.ListRefunds(ctx, row.PaymentIntentID)
 	if err != nil {
+		//nolint:errorlint // one sentinel is enough: callers match errOutcomeUnknown, never the cause
 		return row, fmt.Errorf("%w: %v", errOutcomeUnknown, err)
 	}
 	for _, r := range list {
@@ -117,6 +118,7 @@ func (s *Service) findOrCreate(ctx context.Context, tx db.DBTX, row Row) (Row, e
 		return row, err
 	}
 	if err != nil {
+		//nolint:errorlint // same as above: callers match errOutcomeUnknown, never the cause
 		return row, fmt.Errorf("%w: %v", errOutcomeUnknown, err)
 	}
 	return s.attachAndApply(ctx, tx, row, r)

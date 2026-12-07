@@ -1,4 +1,4 @@
-.PHONY: up down logs migrate seed db-reset reconcile test test-race vet lint tidy hooks
+.PHONY: up down logs migrate seed db-reset reconcile test test-race test-stripe vet lint tidy hooks
 
 # Use the versioned git hooks in .githooks (run once per clone).
 hooks:
@@ -45,10 +45,16 @@ test-race:
 vet:
 	cd backend && go vet ./...
 
-# Fails if any file needs gofmt, then runs go vet.
+# Contract tests against real Stripe test mode (plans/10). Needs STRIPE_SECRET_KEY (sk_test_...).
+# Not a required CI check: see .github/workflows/stripe-contract.yml.
+test-stripe:
+	cd backend && go test -tags stripe -count=1 -v ./internal/stripetest
+
+# gofmt, go vet and golangci-lint (go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.15.0).
 lint:
 	cd backend && test -z "$$(gofmt -l .)"
 	cd backend && go vet ./...
+	cd backend && golangci-lint run ./...
 
 tidy:
 	cd backend && go mod tidy

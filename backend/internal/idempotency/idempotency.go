@@ -150,7 +150,8 @@ func (s *Store) handle(ctx context.Context, scope, key string, lockedAt time.Tim
 func (s *Store) release(scope, key string, lockedAt time.Time) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	s.pool.ExecContext(ctx,
+	// Best effort: if this fails, the stale lock is taken over after its timeout.
+	_, _ = s.pool.ExecContext(ctx,
 		`DELETE FROM idempotency_keys WHERE scope = $1 AND key = $2 AND response_code IS NULL AND locked_at = $3`,
 		scope, key, lockedAt)
 }

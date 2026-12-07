@@ -1,0 +1,73 @@
+:root {
+  font-family: system-ui, sans-serif;
+  color: #1a1a1a;
+  background: #fafafa;
+}
+body {
+  margin: 0;
+}
+header {
+  display: flex;
+  justify-content: space-between;
+  padding: 0.75rem 1.5rem;
+  background: #fff;
+  border-bottom: 1px solid #ddd;
+}
+main {
+  max-width: 960px;
+  margin: 0 auto;
+  padding: 1rem 1.5rem;
+}
+.layout {
+  display: grid;
+  grid-template-columns: 1fr 280px;
+  gap: 2rem;
+}
+.products {
+  list-style: none;
+  padding: 0;
+}
+.products li,
+.cart li {
+  display: flex;
+  gap: 0.75rem;
+  align-items: center;
+  padding: 0.35rem 0;
+}
+.products li span:first-child,
+.cart li span {
+  flex: 1;
+}
+.cart ul {
+  list-style: none;
+  padding: 0;
+}
+.cart input {
+  width: 3.5rem;
+}
+.pager {
+  display: flex;
+  gap: 0.5rem;
+}
+table {
+  border-collapse: collapse;
+  margin-bottom: 1rem;
+}
+th,
+td {
+  text-align: left;
+  padding: 0.25rem 1rem 0.25rem 0;
+}
+form button {
+  margin-top: 1rem;
+}
+.error {
+  color: #b00020;
+}
+.ok {
+  color: #1b7f3b;
+}
+dt {
+  font-weight: 600;
+  margin-top: 0.5rem;
+}

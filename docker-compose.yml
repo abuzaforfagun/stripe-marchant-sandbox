@@ -56,7 +56,17 @@ services:
     depends_on:
       - backend
 
-  # frontend (React/Vite) is added with feature 11.
+  # React app (Vite dev server). The browser calls the API on the host port, so VITE_API_URL
+  # is the published backend port, not backend:8080. ALLOWED_ORIGIN above must match this origin.
+  frontend:
+    build: ./frontend
+    environment:
+      VITE_API_URL: http://localhost:${BACKEND_PORT:-8081}
+      VITE_CUSTOMER_ID: ${VITE_CUSTOMER_ID:-demo-customer}
+    ports:
+      - "5173:5173"
+    depends_on:
+      - backend
 
 volumes:
   pgdata:

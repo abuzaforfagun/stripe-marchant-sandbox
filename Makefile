@@ -1,4 +1,4 @@
-.PHONY: up down logs migrate seed db-reset reconcile test test-race test-stripe vet lint tidy hooks
+.PHONY: up down logs migrate seed db-reset reconcile test test-race test-stripe vet lint tidy hooks fe-install fe-dev fe-test fe-lint
 
 # Use the versioned git hooks in .githooks (run once per clone).
 hooks:
@@ -58,3 +58,17 @@ lint:
 
 tidy:
 	cd backend && go mod tidy
+
+# Frontend (plans/11). `make up` also runs it in Compose on http://localhost:5173.
+fe-install:
+	cd frontend && npm ci
+
+fe-dev:
+	cd frontend && npm run dev
+
+fe-test:
+	cd frontend && npm test
+
+# ESLint, TypeScript and a production build.
+fe-lint:
+	cd frontend && npm run lint && npm run typecheck && npm run build

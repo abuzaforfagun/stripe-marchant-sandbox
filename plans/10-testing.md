@@ -16,6 +16,7 @@ No new product code. If an audit gap turns out to be a real bug, fix it in the o
 | Integration | Repos, constraints, triggers, idempotency middleware, against real Postgres (`TEST_DATABASE_URL`, skipped without it) | each package, `internal/db/schema_test.go` | yes |
 | Concurrency | N goroutines on `/pay`, the same webhook event, refunds, expiry vs paying: exactly one winner | `*_test.go` named `Concurrent`, `Race` or `Parallel` | yes, `-race`, repeated (see CI) |
 | Stripe contract | The fake gateway and our Stripe calls match real Stripe test mode | `backend/internal/stripetest` (new), build tag `stripe` | no, manual (see below) |
+| Frontend (from 11) | Idempotency keys per cart, retries with the same key, one confirm per double-click, declines, polling until a final order status | `frontend/src/**/*.test.ts(x)`, Vitest + Testing Library + MSW | yes, `frontend` job |
 | Manual walkthrough | The whole flow with each test card, in a browser or Postman | README + `postman/` | no |
 
 Rules for the existing layers (the `testing` skill has the how-to):
@@ -29,7 +30,7 @@ Audit result at the start of this feature (by test name; "verify" means the name
 
 | # | Case | Existing tests | Status |
 |---|---|---|---|
-| 1 | Double POST `/pay` gives one PI and one payments row | `TestPayConcurrentRequestsCreateOneIntent`, `TestStartConcurrentCallsCreateOnePaymentIntent`, `TestParallelSameKeyOneBusinessRow` | covered |
+| 1 | Double POST `/pay` gives one PI and one payments row | `TestPayConcurrentRequestsCreateOneIntent`, `TestStartConcurrentCallsCreateOnePaymentIntent`, `TestParallelSameKeyOneBusinessRow`; client side (11): `CheckoutPage.test.tsx` (one order and one `/pay` under StrictMode, one `confirmPayment` per double-click) and `runCheckout.test.ts` (retries reuse the key) | covered |
 | 2 | Duplicate webhook gives one state change, one ledger pair, one outbox row | `TestWebhookSucceededPaysOrderOnceUnderReplays`, `TestWebhookSucceededBooksAndFulfilsOnce`, `TestWebhookConcurrentEventsAndPay` | covered |
 | 3 | Out-of-order webhooks end in `paid` | `TestWebhookOutOfOrderEndsInRightState` | covered |
 | 4 | Tampered body or signature gives 400 and nothing stored | `TestWebhookRejectsBadSignature`, `TestWebhookRejectsOversizedBody` | covered: the test sends a changed body under the old signature, a wrong secret, no header, a stale timestamp and a garbage header, and checks `stripe_events` stays empty |

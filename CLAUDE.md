@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## What this is
 
-A learning sandbox for the Stripe payment lifecycle: a Go API (plus, later, a React app) where correctness comes first. Money must be stored safely and **double charges or double fulfilment must be impossible**. The work is planned feature by feature in `plans/`; `plans/00-master-plan.md` is the source of truth for scope, order, and invariants. Read the relevant feature plan before implementing, and update its "Implementation notes" when the build differs from the plan.
+A learning sandbox for the Stripe payment lifecycle: a Go API and a React app where correctness comes first. Money must be stored safely and **double charges or double fulfilment must be impossible**. The work is planned feature by feature in `plans/`; `plans/00-master-plan.md` is the source of truth for scope, order, and invariants. Read the relevant feature plan before implementing, and update its "Implementation notes" when the build differs from the plan.
 
 Features are built in order (01 → 11, then the draft read-only MCP server and chatbot in 12–13; `01b` is the CI step, `02b` the dev seed: `make seed` loads 100 products; see `plans/`). **No Stripe code or dependency before feature 05** — features 01–04 (setup, schema, orders API, idempotency) run without a Stripe account. Out of scope: subscriptions, Connect, tax, multi-currency pricing, auth (a static `customer_id` stands in).
 
@@ -23,9 +23,13 @@ make lint                # gofmt + vet + golangci-lint (.golangci.yml)
 make test-stripe         # contract tests against real Stripe test mode (needs STRIPE_SECRET_KEY)
 make tidy
 make reconcile          # one reconciliation pass in the running backend; prints the report
+make fe-install         # npm ci in frontend/
+make fe-test            # frontend tests (Vitest + Testing Library + MSW)
+make fe-lint            # ESLint, tsc and a production build
+make fe-dev             # Vite dev server outside Docker (`make up` also runs it on :5173)
 ```
 
-CI (`.github/workflows/ci.yml`) runs gofmt, vet, `golangci-lint`, migrations up/down/up, `go test -race` against a Postgres service, and the concurrency tests again with `-count=10`. The contract tests in `internal/stripetest` (build tag `stripe`) call real Stripe test mode, so they are not in CI; `stripe-contract.yml` runs them by hand or weekly. `plans/10-testing.md` maps each invariant to the test that guards it: keep that table current when you add or move a test. DB constraint tests need `TEST_DATABASE_URL` and skip without it. Locally, point it at a separate database (e.g. `marchent_test`, created once with `CREATE DATABASE marchent_test` in the Compose db), never the one a running backend uses: the backend's outbox worker would take the tests' messages.
+CI (`.github/workflows/ci.yml`) runs gofmt, vet, `golangci-lint`, migrations up/down/up, `go test -race` against a Postgres service, and the concurrency tests again with `-count=10`; a separate `frontend` job runs ESLint, `tsc`, Vitest and `vite build`. The contract tests in `internal/stripetest` (build tag `stripe`) call real Stripe test mode, so they are not in CI; `stripe-contract.yml` runs them by hand or weekly. `plans/10-testing.md` maps each invariant to the test that guards it: keep that table current when you add or move a test. DB constraint tests need `TEST_DATABASE_URL` and skip without it. Locally, point it at a separate database (e.g. `marchent_test`, created once with `CREATE DATABASE marchent_test` in the Compose db), never the one a running backend uses: the backend's outbox worker would take the tests' messages.
 
 Single test: `cd backend && go test ./internal/http -run TestName -v`. Concurrency tests should run with `-race`.
 
@@ -33,7 +37,9 @@ The API is published on host port **8081** (override with `BACKEND_PORT`); insid
 
 ## Architecture
 
-Monorepo: `backend/` (Go module `github.com/abuzaforfagun/stripe-marchant-sandbox`, Go 1.26) and `frontend/` (React + Vite, arrives in feature 11) are independent projects with their own tooling.
+Monorepo: `backend/` (Go module `github.com/abuzaforfagun/stripe-marchant-sandbox`, Go 1.26) and `frontend/` (React + Vite + TypeScript, Node 24) are independent projects with their own tooling.
+
+- **Frontend rules from 11:** it holds no secrets and no business rules. It sends only product ids and quantities, shows the server's prices, totals and order status, and takes the Stripe publishable key from the `/pay` response. Each POST gets its own `Idempotency-Key`. The keys and the order id are kept in `localStorage` per cart content (`src/checkout/attempt.ts`), so retries, reloads and other tabs replay rather than create, and a changed cart gets new keys. The order body is built by `orderItems` (sorted), because the server hashes the raw body: the same cart must give the same bytes. The API's 409s are told apart by their `detail` text (`src/api/payments.ts`): if you change those messages in `internal/http`, update that file and its tests. The browser calls the API directly (`VITE_API_URL`, CORS via `ALLOWED_ORIGIN`), with no Vite proxy.
 
 - **Three binaries, one module.** `cmd/server` is the API (gin, `log/slog` JSON, graceful shutdown). `cmd/migrate` applies migrations and exits. `cmd/reconcile` runs one reconciliation pass (shipped in the API image as `/reconcile`). Compose runs `migrate` as a one-shot service; `backend` depends on it with `service_completed_successfully`, so the API never starts on a failed migration. The API does **not** migrate on startup and should not need DDL rights. The migrator reads `MIGRATE_DATABASE_URL`; the API reads `DATABASE_URL`.
 - **Migrations** live in `backend/migrations/`, are embedded via `go:embed` (`migrations/embed.go`), and run through golang-migrate's `iofs` source with its `postgres` driver. The app talks to Postgres through `database/sql` with the `lib/pq` driver (`internal/db.Open`); there is no pgx dependency.

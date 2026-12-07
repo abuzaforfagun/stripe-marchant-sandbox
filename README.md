@@ -1,8 +1,8 @@
 # Stripe Merchant Sandbox
 
-A learning project for the Stripe payment lifecycle, built as a Go API (a React app comes later). Correctness comes first: money is stored safely, and a double charge or double fulfilment must be impossible.
+A learning project for the Stripe payment lifecycle, built as a Go API and a React app. Correctness comes first: money is stored safely, and a double charge or double fulfilment must be impossible.
 
-> **Status:** milestone M1 is done (features 01-04). Feature 05 adds Stripe PaymentIntents (`POST /orders/:id/pay`), feature 06 adds Stripe webhooks (`POST /webhooks/stripe`), which mark orders paid, feature 07 books each payment in a double-entry ledger and fulfils the order exactly once, feature 08 adds refunds (`POST /orders/:id/refund`) and records disputes, and feature 09 adds a reconciliation job that heals lost webhooks and expires unpaid orders. Feature 10 adds `golangci-lint`, repeated concurrency tests in CI, contract tests against Stripe test mode and the walkthrough below.
+> **Status:** milestone M1 is done (features 01-04). Feature 05 adds Stripe PaymentIntents (`POST /orders/:id/pay`), feature 06 adds Stripe webhooks (`POST /webhooks/stripe`), which mark orders paid, feature 07 books each payment in a double-entry ledger and fulfils the order exactly once, feature 08 adds refunds (`POST /orders/:id/refund`) and records disputes, and feature 09 adds a reconciliation job that heals lost webhooks and expires unpaid orders. Feature 10 adds `golangci-lint`, repeated concurrency tests in CI, contract tests against Stripe test mode and the walkthrough below. Feature 11 adds the React app: product list, checkout with Stripe's Payment Element, and an order page that waits for the webhook.
 
 ## What it will do
 
@@ -19,10 +19,13 @@ cp .env.example .env     # first time only; .env is git-ignored
                          # then set STRIPE_SECRET_KEY (sk_test_...) and STRIPE_PUBLISHABLE_KEY (pk_test_...)
 docker compose --profile dev run --rm --no-deps stripe-cli listen --print-secret
                          # copy the whsec_... into .env as STRIPE_WEBHOOK_SECRET
-make up                  # builds and starts db, migrate, backend
+make up                  # builds and starts db, migrate, backend, frontend
 make seed                # loads 100 sample products (safe to rerun)
 curl localhost:8081/readyz
+docker compose --profile dev up -d stripe-cli   # forwards webhooks, so orders turn paid
 ```
+
+Open **http://localhost:5173**, add products to the cart, check out and pay with `4242 4242 4242 4242` (any future date, any CVC). The order page shows `paid` once the webhook has arrived.
 
 The API listens on **http://localhost:8081** (set `BACKEND_PORT` to change it). Inside Compose it uses port 8080.
 
@@ -39,10 +42,10 @@ The API listens on **http://localhost:8081** (set `BACKEND_PORT` to change it). 
 
 `POST /orders` takes product IDs and quantities; prices and totals come from the database. Sending the same `Idempotency-Key` again returns the first response unchanged; reusing it with a different body is a `422`, and a retry while the first request is still running is a `409`. Errors are RFC 7807 problem JSON.
 
-`POST /orders/:id/pay` creates a Stripe PaymentIntent for the order's total, or returns the one it already has: an order never gets a second live PaymentIntent. Only `pending` and `awaiting_payment` orders can be paid (`409` otherwise). If Stripe is unreachable it returns `502`; retry with the same key. The client secret is never stored; a replayed request fetches it from Stripe again. The browser confirms the payment with Stripe's Payment Element (feature 11). Until then you can confirm from the Stripe CLI:
+`POST /orders/:id/pay` creates a Stripe PaymentIntent for the order's total, or returns the one it already has: an order never gets a second live PaymentIntent. Only `pending` and `awaiting_payment` orders can be paid (`409` otherwise). If Stripe is unreachable it returns `502`; retry with the same key. The client secret is never stored; a replayed request fetches it from Stripe again. The React app confirms the payment in the browser with Stripe's Payment Element. Without the app you can confirm from the Stripe CLI:
 
 ```sh
-stripe payment_intents confirm pi_... --payment-method pm_card_visa --return-url http://localhost:5173/return
+stripe payment_intents confirm pi_... --payment-method pm_card_visa --return-url http://localhost:5173/orders/<order id>
 ```
 
 Stripe keys must be test-mode keys; the API refuses to start with live keys or without them (or without `STRIPE_WEBHOOK_SECRET`).
@@ -93,7 +96,7 @@ Why it cannot charge twice:
 - **Each webhook event is processed once:** the Stripe event id is a primary key, and the order is marked paid with a conditional update, so a replayed success cannot pay twice.
 - **Booked and fulfilled once:** the ledger journal and the outbox row are written in the same transaction that marks the order paid, and unique keys allow one of each per payment or order. The `fulfilments` table allows one row per order, however often the worker runs.
 
-Not built yet: the React checkout (11). The edge cases are listed in [plans/05-payment-intents.md](plans/05-payment-intents.md#implementation-notes), [plans/06-webhooks.md](plans/06-webhooks.md#implementation-notes), [plans/07-ledger-and-fulfilment.md](plans/07-ledger-and-fulfilment.md#implementation-notes) and [plans/08-refunds-and-disputes.md](plans/08-refunds-and-disputes.md#implementation-notes).
+The React app's side of this (one `Idempotency-Key` per POST, kept for the cart so a retry or reload replays the same order and PaymentIntent) is in [plans/11-frontend-react.md](plans/11-frontend-react.md). The edge cases are listed in [plans/05-payment-intents.md](plans/05-payment-intents.md#implementation-notes), [plans/06-webhooks.md](plans/06-webhooks.md#implementation-notes), [plans/07-ledger-and-fulfilment.md](plans/07-ledger-and-fulfilment.md#implementation-notes) and [plans/08-refunds-and-disputes.md](plans/08-refunds-and-disputes.md#implementation-notes).
 
 ## Webhook flow
 
@@ -304,7 +307,7 @@ It adds no new way to change state, so a run racing a webhook, or another run, c
 
 ## Try it
 
-With the stack running (`make up`), stripe-cli started and your `sk_test_...` key in `.env`, the [Postman collection](#postman-collection) walks these in order. Each row is one order paid with one card; check `orders.status`, `payments.status` and `ledger_entries` in the database.
+With the stack running (`make up`), stripe-cli started and your `sk_test_...` key in `.env`, pay each one in the React app at http://localhost:5173, or let the [Postman collection](#postman-collection) walk them in order. Each row is one order paid with one card; check `orders.status`, `payments.status` and `ledger_entries` in the database.
 
 | Card | Behaviour | Expected |
 |---|---|---|
@@ -330,8 +333,9 @@ Then try to break it. Each of these must leave one payment, one ledger pair and 
 | Unit and integration | State transitions, constraints, triggers, idempotency, against real Postgres (`TEST_DATABASE_URL`, skipped without it) | `make test` |
 | Concurrency | N goroutines on `/pay`, one webhook event, refunds, expiry vs paying: one winner | `make test-race` |
 | Stripe contract | The fake gateway behaves like Stripe test mode | `make test-stripe` |
+| Frontend | Idempotency keys and retries, double-click on Pay, declines, polling until the webhook (Vitest + Testing Library, API faked with MSW) | `make fe-test` |
 
-CI runs everything but the contract tests: gofmt, vet, `golangci-lint`, migrations up/down/up, `go test -race`, and the concurrency tests again ten times (`-count=10`), because a race that fails one run in twenty passes a single run. The contract tests need `STRIPE_SECRET_KEY` (a test key; a live key is refused). They run by hand from the Actions tab or weekly (`stripe-contract.yml`, repository secret `STRIPE_TEST_SECRET_KEY`), never for pull requests. [plans/10-testing.md](plans/10-testing.md) maps each safety invariant to the test that guards it.
+CI runs everything but the contract tests: for the frontend ESLint, TypeScript, the tests and a build; for the backend gofmt, vet, `golangci-lint`, migrations up/down/up, `go test -race`, and the concurrency tests again ten times (`-count=10`), because a race that fails one run in twenty passes a single run. The contract tests need `STRIPE_SECRET_KEY` (a test key; a live key is refused). They run by hand from the Actions tab or weekly (`stripe-contract.yml`, repository secret `STRIPE_TEST_SECRET_KEY`), never for pull requests. [plans/10-testing.md](plans/10-testing.md) maps each safety invariant to the test that guards it.
 
 ## Commands
 
@@ -349,6 +353,10 @@ Run from the repo root.
 | `make test-stripe` | Run the contract tests against Stripe test mode (needs `STRIPE_SECRET_KEY`) |
 | `make lint` | Check `gofmt`, run `go vet`, then `golangci-lint` (install: `go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.15.0`) |
 | `make hooks` | Enable the pre-commit hook (once per clone) |
+| `make fe-install` | Install the frontend's packages (`npm ci`; needs Node 24) |
+| `make fe-dev` | Run the frontend outside Docker on http://localhost:5173 |
+| `make fe-test` | Run the frontend tests |
+| `make fe-lint` | ESLint, TypeScript check and a production build of the frontend |
 | `docker compose --profile dev up -d stripe-cli` | Forward Stripe test webhooks to the API |
 
 A single test: `cd backend && go test ./internal/http -run TestName -v`.
@@ -369,7 +377,10 @@ backend/     Go API (module github.com/abuzaforfagun/stripe-marchant-sandbox)
                stripetest (contract tests against real Stripe, build tag `stripe`)
   migrations/  SQL migrations (the schema documentation)
   seed/        sample products for local development
-frontend/    React + Vite app (arrives in feature 11)
+frontend/    React + Vite + TypeScript app (talks to the API at VITE_API_URL)
+  src/api       typed API client, RFC 7807 errors
+  src/checkout  checkout page, Idempotency-Keys per cart, Payment Element form
+  src/orders    order page and the polling hook
 postman/     Postman collection for the whole flow
 plans/       the feature plans; start with 00-master-plan.md
 ```
@@ -416,11 +427,6 @@ Features are built in order. See [plans/00-master-plan.md](plans/00-master-plan.
 | 08 | [Refunds and disputes](plans/08-refunds-and-disputes.md) (done) |
 | 09 | [Reconciliation](plans/09-reconciliation.md) (done) |
 | 10 | [Testing](plans/10-testing.md) (done) |
-| 06 | [Webhooks](plans/06-webhooks.md) (done) |
-| 07 | [Ledger and fulfilment](plans/07-ledger-and-fulfilment.md) (done) |
-| 08 | [Refunds and disputes](plans/08-refunds-and-disputes.md) (done) |
-| 09 | [Reconciliation](plans/09-reconciliation.md) (done) |
-| 10 | [Testing](plans/10-testing.md) |
-| 11 | [React frontend](plans/11-frontend-react.md) |
+| 11 | [React frontend](plans/11-frontend-react.md) (done) |
 | 12 | [Read-only MCP server](plans/12-mcp-server.md) (draft) |
 | 13 | [Support chatbot](plans/13-support-chatbot.md) (draft) |

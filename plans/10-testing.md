@@ -16,6 +16,7 @@ No new product code. If an audit gap turns out to be a real bug, fix it in the o
 | Integration | Repos, constraints, triggers, idempotency middleware, against real Postgres (`TEST_DATABASE_URL`, skipped without it) | each package, `internal/db/schema_test.go` | yes |
 | Concurrency | N goroutines on `/pay`, the same webhook event, refunds, expiry vs paying: exactly one winner | `*_test.go` named `Concurrent`, `Race` or `Parallel` | yes, `-race`, repeated (see CI) |
 | Stripe contract | The fake gateway and our Stripe calls match real Stripe test mode | `backend/internal/stripetest` (new), build tag `stripe` | no, manual (see below) |
+| End to end (from 11b) | The whole flow in a real browser with real Stripe test mode: pay, decline then pay, 3DS, double-click Pay, reload, totals | `frontend/e2e/`, Playwright | yes, `e2e` job (required) |
 | Frontend (from 11) | Idempotency keys per cart, retries with the same key, one confirm per double-click, declines, polling until a final order status | `frontend/src/**/*.test.ts(x)`, Vitest + Testing Library + MSW | yes, `frontend` job |
 | Manual walkthrough | The whole flow with each test card, in a browser or Postman | README + `postman/` | no |
 
@@ -123,7 +124,7 @@ Then four "break it" steps, which are the invariants made visible: double-click 
 - **Coverage targets.** Coverage percent says little here; the invariant table matters more.
 - **Fuzzing** the webhook parser and the money parsing.
 - **Load tests** of `/pay` and the webhook endpoint.
-- **Frontend tests**: arrive with feature 11.
+- **Frontend tests**: feature 11 (Vitest) and 11b (Playwright, in CI on every PR).
 - **Mutation testing** of the state-transition code.
 
 ## Implementation notes

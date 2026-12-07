@@ -80,4 +80,9 @@ GitHub's API cannot attach a file to a comment; drag-and-drop uploads exist only
 - No client secret, card number other than Stripe test cards, or key appears in logs, artifacts or the comment.
 
 ## Implementation notes
-_Fill in where the build differs from this plan._
+- **Built as planned:** six tests in `frontend/e2e/checkout.spec.ts`; Stripe markup only in `e2e/stripe.ts`; DB counts only in `e2e/db.ts`; `e2e.yml` with the `e2e` and `cleanup` jobs; `.github/scripts/e2e-report.mjs` (GIFs and comment text) and `e2e-media.sh` (publish and remove on `e2e-media`); `make e2e` and `make e2e-ui`.
+- **Stripe's Payment Element lists several methods** (card, bank, wallets), so the card fields appear only after clicking "Card". The helper does that.
+- **3D Secure:** the test page is an iframe inside `iframe[src*="three-ds-2-challenge"]`, named `stripe-challenge-frame`. An early click on Complete does nothing, so the helper clicks until the challenge frame is gone.
+- **Recording is per test, in `test-results/`.** GIFs are named by test title and stored under `pr-<n>/<sha7>/`; the sha in the path keeps GitHub's image cache from showing an old run. Each run replaces the whole `pr-<n>/` folder. Passing tests are collapsed in the comment, failed ones open.
+- **Checked locally** (2026-12-08, real Stripe test mode): all six pass (about 1.7 min). Breaking key reuse on purpose (a new attempt on every load) makes the reload test fail with two orders instead of one. The report script made real GIFs from real videos (about 0.9 MB each), and the publish/remove script was tested against a local bare repository (replace, a second PR untouched, remove, nothing-to-change).
+- **Not checked until the first PR run:** the workflow itself on GitHub's runners (Docker, the webhook-secret step, `ffmpeg`), pushing to `e2e-media`, and the comment. Making `e2e` a required check is a branch-protection setting, done after the first green run, because a required check that has never run blocks every PR.

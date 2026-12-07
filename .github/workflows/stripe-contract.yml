@@ -3,6 +3,7 @@ name: Stripe contract tests
 # Calls real Stripe test mode, so it is not part of the required CI checks (plans/10-testing.md).
 # It never runs for pull requests: forks cannot read the secret, and Stripe's uptime should not
 # block a merge. Run it by hand from the Actions tab, or wait for the weekly run.
+# The browser e2e job (e2e.yml) is the deliberate exception: it does run on PRs (plans/11b-e2e-tests.md).
 on:
   workflow_dispatch:
   schedule:

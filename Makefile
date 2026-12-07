@@ -1,4 +1,4 @@
-.PHONY: up down logs migrate seed db-reset reconcile test test-race test-stripe vet lint tidy hooks fe-install fe-dev fe-test fe-lint
+.PHONY: up down logs migrate seed db-reset reconcile test test-race test-stripe vet lint tidy hooks fe-install fe-dev fe-test fe-lint e2e e2e-ui
 
 # Use the versioned git hooks in .githooks (run once per clone).
 hooks:
@@ -72,3 +72,11 @@ fe-test:
 # ESLint, TypeScript and a production build.
 fe-lint:
 	cd frontend && npm run lint && npm run typecheck && npm run build
+
+# Browser e2e tests (plans/11b). Needs the stack up: make up, make seed, and stripe-cli running
+# (docker compose --profile dev up -d stripe-cli). First time: cd frontend && npx playwright install chromium.
+e2e:
+	cd frontend && npx playwright test
+
+e2e-ui:
+	cd frontend && npx playwright test --ui

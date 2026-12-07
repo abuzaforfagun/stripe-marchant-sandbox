@@ -2,7 +2,7 @@
 
 A learning project for the Stripe payment lifecycle, built as a Go API and a React app. Correctness comes first: money is stored safely, and a double charge or double fulfilment must be impossible.
 
-> **Status:** milestone M1 is done (features 01-04). Feature 05 adds Stripe PaymentIntents (`POST /orders/:id/pay`), feature 06 adds Stripe webhooks (`POST /webhooks/stripe`), which mark orders paid, feature 07 books each payment in a double-entry ledger and fulfils the order exactly once, feature 08 adds refunds (`POST /orders/:id/refund`) and records disputes, and feature 09 adds a reconciliation job that heals lost webhooks and expires unpaid orders. Feature 10 adds `golangci-lint`, repeated concurrency tests in CI, contract tests against Stripe test mode and the walkthrough below. Feature 11 adds the React app: product list, checkout with Stripe's Payment Element, and an order page that waits for the webhook.
+> **Status:** milestone M1 is done (features 01-04). Feature 05 adds Stripe PaymentIntents (`POST /orders/:id/pay`), feature 06 adds Stripe webhooks (`POST /webhooks/stripe`), which mark orders paid, feature 07 books each payment in a double-entry ledger and fulfils the order exactly once, feature 08 adds refunds (`POST /orders/:id/refund`) and records disputes, and feature 09 adds a reconciliation job that heals lost webhooks and expires unpaid orders. Feature 10 adds `golangci-lint`, repeated concurrency tests in CI, contract tests against Stripe test mode and the walkthrough below. Feature 11 adds the React app: product list, checkout with Stripe's Payment Element, and an order page that waits for the webhook. Feature 11b adds browser tests of that flow that run on every pull request and post recordings as a PR comment.
 
 ## What it will do
 
@@ -334,8 +334,15 @@ Then try to break it. Each of these must leave one payment, one ledger pair and 
 | Concurrency | N goroutines on `/pay`, one webhook event, refunds, expiry vs paying: one winner | `make test-race` |
 | Stripe contract | The fake gateway behaves like Stripe test mode | `make test-stripe` |
 | Frontend | Idempotency keys and retries, double-click on Pay, declines, polling until the webhook (Vitest + Testing Library, API faked with MSW) | `make fe-test` |
+| End to end | The real app in Chromium against the real stack and Stripe test mode: pay, decline then pay, 3D Secure, double-click, reload, totals (Playwright) | `make e2e` |
 
-CI runs everything but the contract tests: for the frontend ESLint, TypeScript, the tests and a build; for the backend gofmt, vet, `golangci-lint`, migrations up/down/up, `go test -race`, and the concurrency tests again ten times (`-count=10`), because a race that fails one run in twenty passes a single run. The contract tests need `STRIPE_SECRET_KEY` (a test key; a live key is refused). They run by hand from the Actions tab or weekly (`stripe-contract.yml`, repository secret `STRIPE_TEST_SECRET_KEY`), never for pull requests. [plans/10-testing.md](plans/10-testing.md) maps each safety invariant to the test that guards it.
+CI runs everything but the contract tests: for the frontend ESLint, TypeScript, the tests and a build; the `e2e` job on every pull request (see below); for the backend gofmt, vet, `golangci-lint`, migrations up/down/up, `go test -race`, and the concurrency tests again ten times (`-count=10`), because a race that fails one run in twenty passes a single run. The contract tests need `STRIPE_SECRET_KEY` (a test key; a live key is refused). They run by hand from the Actions tab or weekly (`stripe-contract.yml`, repository secret `STRIPE_TEST_SECRET_KEY`), never for pull requests. [plans/10-testing.md](plans/10-testing.md) maps each safety invariant to the test that guards it.
+
+### End-to-end tests
+
+`.github/workflows/e2e.yml` runs the six Playwright tests in `frontend/e2e/` on every pull request, against the whole stack and Stripe test mode (repository secrets `STRIPE_TEST_SECRET_KEY` and `STRIPE_TEST_PUBLISHABLE_KEY`). It is meant to be a required check, so a Stripe test-mode outage can block a merge: rerun the job. Forks get no secrets, so the job is skipped for them.
+
+Each run records a video of every test. The workflow turns them into GIFs, keeps them on the `e2e-media` branch and posts one comment on the pull request that plays them inline; the same comment is updated on every push, and the GIFs are deleted when the PR closes. Full-quality videos and the HTML report are in the run's artifacts for 14 days. No traces are kept, because they would contain the PaymentIntent client secret. Everything that knows Stripe's markup is in `frontend/e2e/stripe.ts`: if a test fails at the card form after a Stripe change, fix it there.
 
 ## Commands
 
@@ -357,6 +364,7 @@ Run from the repo root.
 | `make fe-dev` | Run the frontend outside Docker on http://localhost:5173 |
 | `make fe-test` | Run the frontend tests |
 | `make fe-lint` | ESLint, TypeScript check and a production build of the frontend |
+| `make e2e` / `make e2e-ui` | Run the browser tests, or open Playwright's UI mode (needs the stack, `make seed` and stripe-cli running; first time `cd frontend && npx playwright install chromium`) |
 | `docker compose --profile dev up -d stripe-cli` | Forward Stripe test webhooks to the API |
 
 A single test: `cd backend && go test ./internal/http -run TestName -v`.
@@ -428,5 +436,6 @@ Features are built in order. See [plans/00-master-plan.md](plans/00-master-plan.
 | 09 | [Reconciliation](plans/09-reconciliation.md) (done) |
 | 10 | [Testing](plans/10-testing.md) (done) |
 | 11 | [React frontend](plans/11-frontend-react.md) (done) |
+| 11b | [Browser end-to-end tests](plans/11b-e2e-tests.md) (done) |
 | 12 | [Read-only MCP server](plans/12-mcp-server.md) (draft) |
 | 13 | [Support chatbot](plans/13-support-chatbot.md) (draft) |

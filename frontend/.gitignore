@@ -1,4 +1,7 @@
 node_modules
 dist
 *.tsbuildinfo
+test-results
+playwright-report
 .env.local
+e2e-results.json

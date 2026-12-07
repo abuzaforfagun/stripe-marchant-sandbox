@@ -1,0 +1,135 @@
+name: E2E
+
+# Browser tests of the whole payment flow (plans/11b-e2e-tests.md): the React app, the API, Postgres,
+# Stripe test mode and the webhook. Required to merge. Unlike the contract tests, this one DOES run
+# for pull requests: a Stripe test-mode outage can block a merge (rerun the job, or wait).
+# Forks get no secrets, so the job is skipped for them. Never switch this to pull_request_target.
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, closed]
+  workflow_dispatch:
+
+concurrency:
+  group: e2e-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  e2e:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.action != 'closed' && github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: write        # push the recordings to the e2e-media branch
+      pull-requests: write   # post and update the comment
+    env:
+      PR: ${{ github.event.pull_request.number }}
+      SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Write .env from the repository secrets
+        env:
+          SK: ${{ secrets.STRIPE_TEST_SECRET_KEY }}
+          PK: ${{ secrets.STRIPE_TEST_PUBLISHABLE_KEY }}
+        run: |
+          grep -vE '^STRIPE_(SECRET_KEY|PUBLISHABLE_KEY|WEBHOOK_SECRET)=' .env.example > .env
+          printf 'STRIPE_SECRET_KEY=%s\nSTRIPE_PUBLISHABLE_KEY=%s\n' "$SK" "$PK" >> .env
+          whsec=$(docker compose --profile dev run --rm --no-deps stripe-cli listen --print-secret | grep -o 'whsec_[A-Za-z0-9]*' | head -n1)
+          echo "::add-mask::$whsec"
+          printf 'STRIPE_WEBHOOK_SECRET=%s\n' "$whsec" >> .env
+
+      - name: Start the stack
+        run: |
+          docker compose --profile dev up --build -d
+          for i in $(seq 1 60); do curl -fsS localhost:8081/readyz >/dev/null 2>&1 && break; sleep 2; done
+          curl -fsS localhost:8081/readyz
+          for i in $(seq 1 60); do curl -fsS localhost:5173/ >/dev/null 2>&1 && break; sleep 2; done
+          curl -fsS localhost:5173/ >/dev/null
+          for i in $(seq 1 30); do docker compose logs stripe-cli 2>&1 | grep -q 'Ready!' && break; sleep 2; done
+          docker compose logs stripe-cli 2>&1 | grep -q 'Ready!'
+          make seed
+
+      - name: Install Playwright
+        working-directory: frontend
+        run: |
+          npm ci
+          npx playwright install --with-deps chromium
+
+      - name: Run the e2e tests
+        working-directory: frontend
+        run: npx playwright test
+
+      - name: Make GIFs and the comment
+        if: ${{ !cancelled() && github.event_name == 'pull_request' && hashFiles('frontend/e2e-results.json') != '' }}
+        run: node .github/scripts/e2e-report.mjs frontend/e2e-results.json media-out "$PR" "$SHA" "$GITHUB_REPOSITORY" "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+
+      - name: Publish the GIFs
+        if: ${{ !cancelled() && github.event_name == 'pull_request' && hashFiles('frontend/e2e-results.json') != '' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: .github/scripts/e2e-media.sh publish "$PR" media-out
+
+      - name: Post or update the PR comment
+        if: ${{ !cancelled() && github.event_name == 'pull_request' && hashFiles('frontend/e2e-results.json') != '' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          id=$(gh api "repos/$GITHUB_REPOSITORY/issues/$PR/comments" --paginate \
+            -q '[.[] | select(.user.login == "github-actions[bot]" and (.body | contains("<!-- e2e-videos -->")))][0].id // empty')
+          if [ -n "$id" ]; then
+            gh api -X PATCH "repos/$GITHUB_REPOSITORY/issues/comments/$id" -F body=@media-out/comment.md >/dev/null
+          else
+            gh pr comment "$PR" --body-file media-out/comment.md
+          fi
+
+      # No traces or HAR are recorded (they would hold the PaymentIntent client secret), so the
+      # videos and the HTML report are safe to keep.
+      - name: Upload videos and report
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-videos-and-report
+          path: |
+            frontend/test-results
+            frontend/playwright-report
+          retention-days: 14
+          if-no-files-found: ignore
+
+      - name: Upload service logs
+        if: failure()
+        run: docker compose --profile dev logs --no-color backend stripe-cli frontend > service-logs.txt
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: e2e-service-logs
+          path: service-logs.txt
+          retention-days: 14
+
+      - name: Stop the stack
+        if: always()
+        run: docker compose --profile dev down -v
+
+  cleanup:
+    # When a PR closes, delete its recordings from the e2e-media branch.
+    if: github.event.action == 'closed' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: .github/scripts/e2e-media.sh remove "${{ github.event.pull_request.number }}"

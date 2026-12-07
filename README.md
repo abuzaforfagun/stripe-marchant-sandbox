@@ -2,7 +2,7 @@
 
 A learning project for the Stripe payment lifecycle, built as a Go API (a React app comes later). Correctness comes first: money is stored safely, and a double charge or double fulfilment must be impossible.
 
-> **Status:** milestone M1 is done (features 01-04). Feature 05 adds Stripe PaymentIntents (`POST /orders/:id/pay`), feature 06 adds Stripe webhooks (`POST /webhooks/stripe`), which mark orders paid, feature 07 books each payment in a double-entry ledger and fulfils the order exactly once, feature 08 adds refunds (`POST /orders/:id/refund`) and records disputes, and feature 09 adds a reconciliation job that heals lost webhooks and expires unpaid orders. Testing (10) is next.
+> **Status:** milestone M1 is done (features 01-04). Feature 05 adds Stripe PaymentIntents (`POST /orders/:id/pay`), feature 06 adds Stripe webhooks (`POST /webhooks/stripe`), which mark orders paid, feature 07 books each payment in a double-entry ledger and fulfils the order exactly once, feature 08 adds refunds (`POST /orders/:id/refund`) and records disputes, and feature 09 adds a reconciliation job that heals lost webhooks and expires unpaid orders. Feature 10 adds `golangci-lint`, repeated concurrency tests in CI, contract tests against Stripe test mode and the walkthrough below.
 
 ## What it will do
 
@@ -302,6 +302,37 @@ It adds no new way to change state, so a run racing a webhook, or another run, c
 
 [postman/](postman/) holds a collection that walks the whole flow against the local API: health, order, pay, confirm at Stripe, webhook, fulfilment, refunds, a declined card, a dispute, the reconciliation scenarios and the guard rails (missing or reused `Idempotency-Key`, bad webhook signature). It is in Postman's v3 YAML format: open the `postman/` folder in Postman (Local Mode), select the "Stripe merchant sandbox (local)" environment, put your `sk_test_...` key in its `stripe_secret_key` (the collection plays the customer by confirming PaymentIntents at Stripe), and run it with stripe-cli started. Local Mode writes that value into `postman/Stripe merchant sandbox (local).environment.yaml`, so empty it again before committing. The reconciliation folders need a `make reconcile` step in a terminal; each folder says when.
 
+## Try it
+
+With the stack running (`make up`), stripe-cli started and your `sk_test_...` key in `.env`, the [Postman collection](#postman-collection) walks these in order. Each row is one order paid with one card; check `orders.status`, `payments.status` and `ledger_entries` in the database.
+
+| Card | Behaviour | Expected |
+|---|---|---|
+| `4242 4242 4242 4242` | success | order `paid`, one ledger pair, fulfilment ran once |
+| `4000 0025 0000 3155` | 3D Secure | payment `requires_action`, then order `paid` after authentication |
+| `4000 0000 0000 9995` | insufficient funds | declined; the payment stays live and a retry with another card works |
+| `4000 0000 0000 0002` | generic decline | same as above |
+| `4000 0000 0000 0259` | dispute after payment | dispute row and ledger entries (withdrawn, then reinstated if won) |
+| a success card, then `POST /orders/{id}/refund` | partial then full refund | `partially_refunded`, then `refunded`; a refund above what is left is refused |
+
+Then try to break it. Each of these must leave one payment, one ledger pair and one fulfilment:
+
+1. **Double click:** send `POST /orders/{id}/pay` twice at once, with different keys. One PaymentIntent.
+2. **Replayed webhook:** `stripe events resend <evt_id>` for an event already processed. `200`, no change.
+3. **Lost webhook:** `docker compose stop stripe-cli`, pay, then `make reconcile`. The order is paid.
+4. **Client amount:** send `amount` or `total_amount` in an order or pay request. It is refused or ignored.
+5. **Tampered webhook:** send the same body with one changed byte to `/webhooks/stripe`. `400`.
+
+## Testing
+
+| Layer | What it proves | Run |
+|---|---|---|
+| Unit and integration | State transitions, constraints, triggers, idempotency, against real Postgres (`TEST_DATABASE_URL`, skipped without it) | `make test` |
+| Concurrency | N goroutines on `/pay`, one webhook event, refunds, expiry vs paying: one winner | `make test-race` |
+| Stripe contract | The fake gateway behaves like Stripe test mode | `make test-stripe` |
+
+CI runs everything but the contract tests: gofmt, vet, `golangci-lint`, migrations up/down/up, `go test -race`, and the concurrency tests again ten times (`-count=10`), because a race that fails one run in twenty passes a single run. The contract tests need `STRIPE_SECRET_KEY` (a test key; a live key is refused). They run by hand from the Actions tab or weekly (`stripe-contract.yml`, repository secret `STRIPE_TEST_SECRET_KEY`), never for pull requests. [plans/10-testing.md](plans/10-testing.md) maps each safety invariant to the test that guards it.
+
 ## Commands
 
 Run from the repo root.
@@ -315,7 +346,8 @@ Run from the repo root.
 | `make reconcile` | Run one reconciliation pass and print its report (needs the stack running) |
 | `make test` | Run the Go tests |
 | `make test-race` | Run the Go tests with the race detector (needs a C compiler such as gcc) |
-| `make lint` | Check `gofmt`, then run `go vet` |
+| `make test-stripe` | Run the contract tests against Stripe test mode (needs `STRIPE_SECRET_KEY`) |
+| `make lint` | Check `gofmt`, run `go vet`, then `golangci-lint` (install: `go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.15.0`) |
 | `make hooks` | Enable the pre-commit hook (once per clone) |
 | `docker compose --profile dev up -d stripe-cli` | Forward Stripe test webhooks to the API |
 
@@ -333,7 +365,8 @@ backend/     Go API (module github.com/abuzaforfagun/stripe-marchant-sandbox)
   cmd/migrate  applies migrations, then exits
   cmd/reconcile  one reconciliation pass (make reconcile)
   internal/    config, db, http, products, orders, idempotency, payments, webhooks,
-               ledger, outbox, fulfilment, refunds, disputes, reconcile
+               ledger, outbox, fulfilment, refunds, disputes, reconcile,
+               stripetest (contract tests against real Stripe, build tag `stripe`)
   migrations/  SQL migrations (the schema documentation)
   seed/        sample products for local development
 frontend/    React + Vite app (arrives in feature 11)
@@ -378,6 +411,11 @@ Features are built in order. See [plans/00-master-plan.md](plans/00-master-plan.
 | 03 | [Orders API](plans/03-orders-api.md) (done) |
 | 04 | [Idempotency](plans/04-idempotency.md) (done) |
 | 05 | [PaymentIntents](plans/05-payment-intents.md) (done) |
+| 06 | [Webhooks](plans/06-webhooks.md) (done) |
+| 07 | [Ledger and fulfilment](plans/07-ledger-and-fulfilment.md) (done) |
+| 08 | [Refunds and disputes](plans/08-refunds-and-disputes.md) (done) |
+| 09 | [Reconciliation](plans/09-reconciliation.md) (done) |
+| 10 | [Testing](plans/10-testing.md) (done) |
 | 06 | [Webhooks](plans/06-webhooks.md) (done) |
 | 07 | [Ledger and fulfilment](plans/07-ledger-and-fulfilment.md) (done) |
 | 08 | [Refunds and disputes](plans/08-refunds-and-disputes.md) (done) |

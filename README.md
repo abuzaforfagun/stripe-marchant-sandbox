@@ -2,7 +2,7 @@
 
 A learning project for the Stripe payment lifecycle, built as a Go API (a React app comes later). Correctness comes first: money is stored safely, and a double charge or double fulfilment must be impossible.
 
-> **Status:** milestone M1 is done (features 01-04). Feature 05 adds Stripe PaymentIntents (`POST /orders/:id/pay`), feature 06 adds Stripe webhooks (`POST /webhooks/stripe`), which mark orders paid, feature 07 books each payment in a double-entry ledger and fulfils the order exactly once, and feature 08 adds refunds (`POST /orders/:id/refund`) and records disputes. Reconciliation (09) is next.
+> **Status:** milestone M1 is done (features 01-04). Feature 05 adds Stripe PaymentIntents (`POST /orders/:id/pay`), feature 06 adds Stripe webhooks (`POST /webhooks/stripe`), which mark orders paid, feature 07 books each payment in a double-entry ledger and fulfils the order exactly once, feature 08 adds refunds (`POST /orders/:id/refund`) and records disputes, and feature 09 adds a reconciliation job that heals lost webhooks and expires unpaid orders. Testing (10) is next.
 
 ## What it will do
 
@@ -93,7 +93,7 @@ Why it cannot charge twice:
 - **Each webhook event is processed once:** the Stripe event id is a primary key, and the order is marked paid with a conditional update, so a replayed success cannot pay twice.
 - **Booked and fulfilled once:** the ledger journal and the outbox row are written in the same transaction that marks the order paid, and unique keys allow one of each per payment or order. The `fulfilments` table allows one row per order, however often the worker runs.
 
-Not built yet: reconciliation (09) and the React checkout (11). The edge cases are listed in [plans/05-payment-intents.md](plans/05-payment-intents.md#implementation-notes), [plans/06-webhooks.md](plans/06-webhooks.md#implementation-notes), [plans/07-ledger-and-fulfilment.md](plans/07-ledger-and-fulfilment.md#implementation-notes) and [plans/08-refunds-and-disputes.md](plans/08-refunds-and-disputes.md#implementation-notes).
+Not built yet: the React checkout (11). The edge cases are listed in [plans/05-payment-intents.md](plans/05-payment-intents.md#implementation-notes), [plans/06-webhooks.md](plans/06-webhooks.md#implementation-notes), [plans/07-ledger-and-fulfilment.md](plans/07-ledger-and-fulfilment.md#implementation-notes) and [plans/08-refunds-and-disputes.md](plans/08-refunds-and-disputes.md#implementation-notes).
 
 ## Webhook flow
 
@@ -285,6 +285,19 @@ Stripe                         API                                   Postgres
 
 Try it in test mode: pay with `pm_card_visa` and refund; pay with `pm_card_refundFail` to see a refund succeed and then fail; pay with `pm_card_createDispute` (or `pm_card_createDisputeInquiry`) to get a dispute.
 
+## Reconciliation
+
+Webhooks can be lost: stripe-cli was down, or the API kept failing until Stripe stopped retrying. A reconciliation job finds where our database has drifted from Stripe and heals it. The API runs it every `RECONCILE_INTERVAL` (default 10 minutes, `0` turns it off), and `make reconcile` runs one pass by hand and prints the report.
+
+One run:
+
+1. **Syncs stuck rows.** Payments, refunds (with a Stripe id) and disputes that are not final and haven't changed for `RECONCILE_STUCK_AFTER` (15m) are synced with the same `Sync` the webhook calls.
+2. **Replays missed events.** It lists Stripe's events of every handled type from the last `RECONCILE_EVENT_LOOKBACK` (72h; Stripe keeps 30 days), and runs the ones missing from `stripe_events` through the webhook's own code. A webhook arriving at the same moment is a duplicate.
+3. **Expires unpaid orders.** Orders still unpaid `ORDER_EXPIRY` (24h) after they were created become `expired`, and their PaymentIntent is cancelled at Stripe (key `pi-cancel:{payment_id}`). If Stripe refuses because the customer just paid, the order is paid instead. An order is expired only after Stripe confirms the cancel.
+4. **Reports** (ids and counts only): ledger imbalances, amount mismatches, flagged results, money taken on cancelled or expired orders, paid orders without a payment, PaymentIntents at Stripe with no payment row, flagged events, dead outbox messages, refunds pending over an hour, and paid orders unfulfilled over an hour.
+
+It adds no new way to change state, so a run racing a webhook, or another run, can't pay, book or fulfil anything twice. Only one run happens at a time (a Postgres advisory lock), each item has its own transaction, and each step reads its work 100 rows at a time, so rows that never heal can't hold up the rest. `make reconcile` exits `0` when the report is clean, `1` when the run failed, and `2` when it found problems.
+
 ## Commands
 
 Run from the repo root.
@@ -295,6 +308,7 @@ Run from the repo root.
 | `make logs` | Follow backend logs |
 | `make migrate` | Apply pending database migrations |
 | `make seed` | Load the 100 sample products (needs the stack running) |
+| `make reconcile` | Run one reconciliation pass and print its report (needs the stack running) |
 | `make test` | Run the Go tests |
 | `make test-race` | Run the Go tests with the race detector (needs a C compiler such as gcc) |
 | `make lint` | Check `gofmt`, then run `go vet` |
@@ -313,19 +327,20 @@ A single test: `cd backend && go test ./internal/http -run TestName -v`.
 backend/     Go API (module github.com/abuzaforfagun/stripe-marchant-sandbox)
   cmd/server   the API: gin, JSON logs, graceful shutdown
   cmd/migrate  applies migrations, then exits
+  cmd/reconcile  one reconciliation pass (make reconcile)
   internal/    config, db, http, products, orders, idempotency, payments, webhooks,
-               ledger, outbox, fulfilment, refunds, disputes
+               ledger, outbox, fulfilment, refunds, disputes, reconcile
   migrations/  SQL migrations (the schema documentation)
   seed/        sample products for local development
 frontend/    React + Vite app (arrives in feature 11)
 plans/       the feature plans; start with 00-master-plan.md
 ```
 
-- **Two binaries, one module.** The `migrate` container runs once and the API starts only if it succeeds. The API never migrates on startup and needs no schema-change rights.
+- **Three binaries, one module.** `reconcile` ships in the API image as `/reconcile`. The `migrate` container runs once and the API starts only if it succeeds. The API never migrates on startup and needs no schema-change rights.
 - **Migrations** are embedded in the binary and run with golang-migrate. A committed migration is never edited; changes go in a new one.
 - **Config** comes from environment variables and fails fast when a required one is missing.
 - **One package per domain concept** under `internal/`; in `internal/http`, one file per resource.
-- **Stripe** is reached only through `internal/payments` (official `stripe-go` client behind a small interface, faked in tests). Every PaymentIntent create carries a deterministic idempotency key, `pi-create:{order_id}:{attempt}`, and every refund create `refund:{refund_id}`.
+- **Stripe** is reached only through `internal/payments` (official `stripe-go` client behind a small interface, faked in tests). Every PaymentIntent create carries a deterministic idempotency key, `pi-create:{order_id}:{attempt}`, every refund create `refund:{refund_id}`, and every PaymentIntent cancel `pi-cancel:{payment_id}`.
 
 ## Safety rules
 
@@ -361,7 +376,7 @@ Features are built in order. See [plans/00-master-plan.md](plans/00-master-plan.
 | 06 | [Webhooks](plans/06-webhooks.md) (done) |
 | 07 | [Ledger and fulfilment](plans/07-ledger-and-fulfilment.md) (done) |
 | 08 | [Refunds and disputes](plans/08-refunds-and-disputes.md) (done) |
-| 09 | [Reconciliation](plans/09-reconciliation.md) |
+| 09 | [Reconciliation](plans/09-reconciliation.md) (done) |
 | 10 | [Testing](plans/10-testing.md) |
 | 11 | [React frontend](plans/11-frontend-react.md) |
 | 12 | [Read-only MCP server](plans/12-mcp-server.md) (draft) |

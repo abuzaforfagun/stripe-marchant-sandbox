@@ -1,4 +1,4 @@
-.PHONY: up down logs migrate seed test test-race vet lint tidy hooks
+.PHONY: up down logs migrate seed reconcile test test-race vet lint tidy hooks
 
 # Use the versioned git hooks in .githooks (run once per clone).
 hooks:
@@ -20,6 +20,10 @@ migrate:
 # Load the 100 dev products (repeatable; needs `make up` or the db service running).
 seed:
 	docker compose exec -T db psql -U app -d marchent -v ON_ERROR_STOP=1 < backend/seed/seed.sql
+
+# One reconciliation pass (plans/09); prints the report. Exit 0 clean, 1 failed, 2 problems found.
+reconcile:
+	docker compose exec backend /reconcile
 
 test:
 	cd backend && go test ./...

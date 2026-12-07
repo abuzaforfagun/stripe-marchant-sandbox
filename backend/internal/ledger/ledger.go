@@ -67,19 +67,19 @@ func (r *Repo) RecordPaymentSucceeded(ctx context.Context, q db.DBTX, p PaymentP
 // Imbalances lists ledger and refund problems. Every list is empty when all is healthy.
 type Imbalances struct {
 	// UnbalancedJournals are journals whose debits differ from their credits.
-	UnbalancedJournals []string
+	UnbalancedJournals []string `json:"unbalanced_journals"`
 	// PaymentsWithoutJournal are succeeded payments on paid orders that do not have exactly one
 	// payment_succeeded journal debiting stripe_receivable for the payment amount.
-	PaymentsWithoutJournal []string
+	PaymentsWithoutJournal []string `json:"payments_without_journal"`
 	// OverRefundedPayments are payments whose active refunds add up to more than the payment.
-	OverRefundedPayments []string
+	OverRefundedPayments []string `json:"over_refunded_payments"`
 	// RefundsWithWrongJournals are refunds whose journals do not match their status: a succeeded
 	// refund needs exactly one refund_succeeded journal for its amount and no reversal; a failed
 	// one needs either none or one of each; any other status needs none.
-	RefundsWithWrongJournals []string
+	RefundsWithWrongJournals []string `json:"refunds_with_wrong_journals"`
 	// OrdersWithWrongRefundStatus are paid orders whose status (paid, partially_refunded,
 	// refunded) does not match the total of their succeeded refunds.
-	OrdersWithWrongRefundStatus []string
+	OrdersWithWrongRefundStatus []string `json:"orders_with_wrong_refund_status"`
 }
 
 // Imbalances runs the ledger check queries. Feature 09's reconciliation report uses it too.

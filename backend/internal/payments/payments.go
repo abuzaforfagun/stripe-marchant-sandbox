@@ -52,6 +52,9 @@ type Intent struct {
 	Currency     string
 	// LastError is Stripe's last_payment_error message (no card data), empty when none.
 	LastError string
+	// OrderID is metadata.order_id: the order /pay created it for, empty for a PaymentIntent
+	// made outside our API.
+	OrderID string
 }
 
 // CreateIntent describes a PaymentIntent to create. Amount and currency come from the order row.
@@ -67,6 +70,12 @@ type Gateway interface {
 	// CreatePaymentIntent must send IdempotencyKey(in.OrderID, in.Attempt) to Stripe.
 	CreatePaymentIntent(ctx context.Context, in CreateIntent) (Intent, error)
 	GetPaymentIntent(ctx context.Context, id string) (Intent, error)
+	// CancelPaymentIntent cancels a PaymentIntent as abandoned. It must send
+	// PICancelIdempotencyKey(paymentID) to Stripe. Stripe refuses (a *RejectedError) when the
+	// PaymentIntent can no longer be cancelled, e.g. it succeeded.
+	CancelPaymentIntent(ctx context.Context, piID, paymentID string) (Intent, error)
+	// ListPaymentIntents returns the PaymentIntents created since the given time.
+	ListPaymentIntents(ctx context.Context, since time.Time) ([]Intent, error)
 
 	// CreateRefund must send RefundIdempotencyKey(in.RefundID) to Stripe.
 	CreateRefund(ctx context.Context, in CreateRefund) (Refund, error)
@@ -133,6 +142,10 @@ type BalanceTransaction struct {
 func IdempotencyKey(orderID string, attempt int) string {
 	return fmt.Sprintf("pi-create:%s:%d", orderID, attempt)
 }
+
+// PICancelIdempotencyKey is the deterministic Stripe Idempotency-Key for cancelling a payment's
+// PaymentIntent.
+func PICancelIdempotencyKey(paymentID string) string { return "pi-cancel:" + paymentID }
 
 // Orders is the order domain as payments needs it.
 type Orders interface {

@@ -225,6 +225,26 @@ func (r *Repo) MarkPaid(ctx context.Context, q db.DBTX, id string) error {
 	return nil
 }
 
+// MarkExpired moves an unpaid order (pending or awaiting_payment) to expired. The update is
+// conditional, so it fails unless the order is still unpaid. The caller holds the order lock and
+// has made sure the order has no live PaymentIntent left (plans/09).
+func (r *Repo) MarkExpired(ctx context.Context, q db.DBTX, id string) error {
+	res, err := q.ExecContext(ctx,
+		`UPDATE orders SET status = 'expired', version = version + 1
+		 WHERE id = $1::uuid AND status IN ('pending','awaiting_payment')`, id)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n != 1 {
+		return fmt.Errorf("order %s is no longer unpaid", id)
+	}
+	return nil
+}
+
 // CanRefund reports whether a refund may be started for the order.
 func (p Payable) CanRefund() bool { return p.Status == "paid" || p.Status == "partially_refunded" }
 

@@ -22,7 +22,10 @@ type StripeGateway struct {
 // NewStripeGateway returns a gateway whose calls, retries included, finish within timeout.
 // /pay holds the order row lock during the call, so keep it short.
 func NewStripeGateway(secretKey string, timeout time.Duration) *StripeGateway {
-	return &StripeGateway{sc: stripe.NewClient(secretKey), timeout: timeout}
+	// stripe-go's own logger prints every error response body, which can embed a PaymentIntent.
+	// It is turned off: our callers log safeError's summary instead.
+	quiet := stripe.NewBackendsWithConfig(&stripe.BackendConfig{LeveledLogger: &stripe.LeveledLogger{Level: stripe.LevelNull}})
+	return &StripeGateway{sc: stripe.NewClient(secretKey, stripe.WithBackends(quiet)), timeout: timeout}
 }
 
 func (g *StripeGateway) CreatePaymentIntent(ctx context.Context, in CreateIntent) (Intent, error) {
@@ -53,6 +56,48 @@ func (g *StripeGateway) GetPaymentIntent(ctx context.Context, id string) (Intent
 	return toIntent(pi), nil
 }
 
+func (g *StripeGateway) CancelPaymentIntent(ctx context.Context, piID, paymentID string) (Intent, error) {
+	ctx, cancel := context.WithTimeout(ctx, g.timeout)
+	defer cancel()
+	params := &stripe.PaymentIntentCancelParams{CancellationReason: stripe.String("abandoned")}
+	params.SetIdempotencyKey(PICancelIdempotencyKey(paymentID))
+	pi, err := g.sc.V1PaymentIntents.Cancel(ctx, piID, params)
+	if err != nil {
+		return Intent{}, safeError("cancel payment intent "+piID, err)
+	}
+	return toIntent(pi), nil
+}
+
+// ListPaymentIntents pages through every PaymentIntent created since the given time.
+func (g *StripeGateway) ListPaymentIntents(ctx context.Context, since time.Time) ([]Intent, error) {
+	params := &stripe.PaymentIntentListParams{CreatedRange: &stripe.RangeQueryParams{GreaterThanOrEqual: since.Unix()}}
+	var out []Intent
+	for pi, err := range g.sc.V1PaymentIntents.List(ctx, params).All(ctx) {
+		if err != nil {
+			return nil, safeError("list payment intents", err)
+		}
+		out = append(out, toIntent(pi))
+	}
+	return out, nil
+}
+
+// ListEvents pages through every event of the given types (at most 20) created since the given
+// time. Stripe keeps events for 30 days. Only reconciliation uses it.
+func (g *StripeGateway) ListEvents(ctx context.Context, since time.Time, types []string) ([]stripe.Event, error) {
+	params := &stripe.EventListParams{
+		CreatedRange: &stripe.RangeQueryParams{GreaterThanOrEqual: since.Unix()},
+		Types:        stripe.StringSlice(types),
+	}
+	var out []stripe.Event
+	for ev, err := range g.sc.V1Events.List(ctx, params).All(ctx) {
+		if err != nil {
+			return nil, safeError("list events", err)
+		}
+		out = append(out, *ev)
+	}
+	return out, nil
+}
+
 func toIntent(pi *stripe.PaymentIntent) Intent {
 	var lastErr string
 	if pi.LastPaymentError != nil {
@@ -66,6 +111,7 @@ func toIntent(pi *stripe.PaymentIntent) Intent {
 		Status:       string(pi.Status),
 		Amount:       pi.Amount,
 		Currency:     strings.ToUpper(string(pi.Currency)),
+		OrderID:      pi.Metadata["order_id"],
 	}
 }
 

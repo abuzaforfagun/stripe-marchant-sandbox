@@ -16,7 +16,7 @@ type Config struct {
 	// Interval is how long the worker waits when there is nothing to do. Default 1s.
 	Interval time.Duration
 	// MaxAttempts is how many failed attempts a message gets before the worker stops retrying it
-	// and leaves it for a person. Default 10.
+	// and leaves it for a person. Default DefaultMaxAttempts.
 	MaxAttempts int
 	// MaxBackoff caps the wait between attempts (1s, 2s, 4s, ...). Default 5m.
 	MaxBackoff time.Duration
@@ -24,6 +24,10 @@ type Config struct {
 	// Run's ctx is cancelled, up to this long. Default 30s.
 	MessageTimeout time.Duration
 }
+
+// DefaultMaxAttempts is the attempts a message gets when Config.MaxAttempts is unset. The
+// reconciliation report (plans/09) lists messages that reached it.
+const DefaultMaxAttempts = 10
 
 // Worker hands pending outbox messages to their handlers, one message per transaction. Several
 // workers (or server replicas) can run at once: rows are claimed with FOR UPDATE SKIP LOCKED, so
@@ -43,7 +47,7 @@ func NewWorker(pool *sql.DB, handlers map[string]Handler, cfg Config, log *slog.
 		cfg.Interval = time.Second
 	}
 	if cfg.MaxAttempts <= 0 {
-		cfg.MaxAttempts = 10
+		cfg.MaxAttempts = DefaultMaxAttempts
 	}
 	if cfg.MaxBackoff <= 0 {
 		cfg.MaxBackoff = 5 * time.Minute

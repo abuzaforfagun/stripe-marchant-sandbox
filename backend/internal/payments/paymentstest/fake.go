@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/stripe/stripe-go/v87"
 
 	"github.com/abuzaforfagun/stripe-marchant-sandbox/internal/payments"
 )
@@ -36,6 +37,11 @@ type Gateway struct {
 	refundKeys   []string
 	refundCreate refundBehaviour
 	disputes     map[string]payments.Dispute
+
+	intentOrder []string // PaymentIntent ids in creation order
+	cancelKeys  []string
+	failCancel  error
+	events      []stripe.Event
 }
 
 func New() *Gateway {
@@ -68,9 +74,11 @@ func (g *Gateway) CreatePaymentIntent(_ context.Context, in payments.CreateInten
 			Status:       "requires_payment_method",
 			Amount:       in.Amount,
 			Currency:     in.Currency,
+			OrderID:      in.OrderID,
 		}
 		g.byKey[key] = it
 		g.byID[id] = it
+		g.intentOrder = append(g.intentOrder, id)
 	}
 	if g.LoseNextResponse {
 		g.LoseNextResponse = false
@@ -97,6 +105,11 @@ func (g *Gateway) GetPaymentIntent(_ context.Context, id string) (payments.Inten
 func (g *Gateway) SetStatus(id, status, lastError string) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	g.setStatusLocked(id, status, lastError)
+}
+
+// setStatusLocked is SetStatus for a caller that holds g.mu.
+func (g *Gateway) setStatusLocked(id, status, lastError string) {
 	it, ok := g.byID[id]
 	if !ok {
 		panic("paymentstest: no such payment intent " + id)
@@ -108,6 +121,15 @@ func (g *Gateway) SetStatus(id, status, lastError string) {
 			g.byKey[k] = it
 		}
 	}
+}
+
+// SetAmount changes a PaymentIntent's amount at "Stripe", so it no longer matches our payment row.
+func (g *Gateway) SetAmount(id string, amount int64) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	it := g.byID[id]
+	it.Amount = amount
+	g.byID[id] = it
 }
 
 // SetFailGet makes every retrieve fail with err until it is called with nil.

@@ -6,8 +6,10 @@ package webhooks
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 
 	"github.com/stripe/stripe-go/v87"
@@ -55,6 +57,20 @@ var disputeEvents = map[string]bool{
 	"charge.dispute.closed":           true,
 	"charge.dispute.funds_withdrawn":  true,
 	"charge.dispute.funds_reinstated": true,
+}
+
+// HandledTypes lists every event type the processor acts on, sorted. Reconciliation replays
+// exactly these, and the stripe-cli --events list in docker-compose.yml must match it (a test
+// checks). Stripe's events list accepts at most 20 types.
+func HandledTypes() []string {
+	types := []string{"charge.refunded"}
+	for _, m := range []map[string]bool{paymentIntentEvents, refundEvents, disputeEvents} {
+		for t := range m {
+			types = append(types, t)
+		}
+	}
+	sort.Strings(types)
+	return types
 }
 
 // Payments is the payment domain as webhooks need it.
@@ -107,6 +123,24 @@ func (p *Processor) Handle(ctx context.Context, payload []byte, signature string
 	if err != nil {
 		return Result{}, fmt.Errorf("%w: %v", ErrInvalidSignature, err)
 	}
+	return p.process(ctx, ev, payload)
+}
+
+// Process stores and processes an event that is already known to come from Stripe: one listed
+// from Stripe's API by reconciliation (plans/09), which needs no signature. It is exactly what
+// Handle does after the signature check, so a replayed event and a webhook delivery of the same
+// event are deduplicated against each other.
+func (p *Processor) Process(ctx context.Context, ev stripe.Event) (Result, error) {
+	payload, err := json.Marshal(ev)
+	if err != nil {
+		return Result{EventID: ev.ID, Type: string(ev.Type)}, err
+	}
+	return p.process(ctx, ev, payload)
+}
+
+// process dedupes, dispatches and stores one event in one transaction. payload is the event body
+// to store (stripped of secrets and personal data below).
+func (p *Processor) process(ctx context.Context, ev stripe.Event, payload []byte) (Result, error) {
 	res := Result{EventID: ev.ID, Type: string(ev.Type)}
 
 	tx, err := p.pool.BeginTx(ctx, nil)
@@ -125,7 +159,8 @@ func (p *Processor) Handle(ctx context.Context, payload []byte, signature string
 	// An event id is processed once, ever. To run a flagged event again after fixing the data,
 	// delete its row and resend it (`stripe events resend <evt>`).
 	// Never stored: the client secret, billing details (PII), payment method details, and the
-	// personal data in charges (receipt_email, shipping) and dispute evidence.
+	// personal data in charges (receipt_email, shipping) and dispute evidence, and the payment
+	// method (with its billing details) inside a PaymentIntent's last_payment_error.
 	ins, err := tx.ExecContext(ctx,
 		`INSERT INTO stripe_events (id, type, payload)
 		 VALUES ($1, $2, $3::jsonb #- '{data,object,client_secret}'
@@ -134,7 +169,9 @@ func (p *Processor) Handle(ctx context.Context, payload []byte, signature string
 		                           #- '{data,object,receipt_email}'
 		                           #- '{data,object,shipping}'
 		                           #- '{data,object,evidence}'
-		                           #- '{data,previous_attributes,evidence}')
+		                           #- '{data,object,last_payment_error,payment_method}'
+		                           #- '{data,previous_attributes,evidence}'
+		                           #- '{data,previous_attributes,last_payment_error,payment_method}')
 		 ON CONFLICT (id) DO NOTHING`, ev.ID, string(ev.Type), string(payload))
 	if err != nil {
 		return res, err

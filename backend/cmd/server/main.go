@@ -21,6 +21,7 @@ import (
 	"github.com/abuzaforfagun/stripe-marchant-sandbox/internal/outbox"
 	"github.com/abuzaforfagun/stripe-marchant-sandbox/internal/payments"
 	"github.com/abuzaforfagun/stripe-marchant-sandbox/internal/products"
+	"github.com/abuzaforfagun/stripe-marchant-sandbox/internal/reconcile"
 	"github.com/abuzaforfagun/stripe-marchant-sandbox/internal/refunds"
 	"github.com/abuzaforfagun/stripe-marchant-sandbox/internal/webhooks"
 )
@@ -78,10 +79,29 @@ func run(log *slog.Logger) error {
 		log.Info("refund sweeper started")
 		refundsSvc.RunSweeper(ctx, time.Minute)
 	}()
+	processor := webhooks.NewProcessor(pool, cfg.StripeWebhookSecret, paymentsSvc, refundsSvc, disputesSvc)
+	// Reconciliation heals drift from lost webhooks (plans/09). RECONCILE_INTERVAL=0 turns it off.
+	reconcileDone := make(chan struct{})
+	go func() {
+		defer close(reconcileDone)
+		if cfg.ReconcileInterval == 0 {
+			log.Info("reconciliation off")
+			return
+		}
+		rec := reconcile.NewService(pool, reconcile.Deps{
+			Orders: ordersRepo, Payments: paymentsSvc, Refunds: refundsSvc, Disputes: disputesSvc,
+			Events: processor, Gateway: gateway, Ledger: ledgerRepo,
+		}, reconcile.Config{
+			StuckAfter: cfg.ReconcileStuckAfter, EventLookback: cfg.ReconcileEventLookback, OrderExpiry: cfg.OrderExpiry,
+		}, log)
+		log.Info("reconciliation started", "every", cfg.ReconcileInterval.String())
+		rec.RunLoop(ctx, cfg.ReconcileInterval)
+	}()
 	defer func() {
 		stop()
 		<-workerDone
 		<-sweeperDone
+		<-reconcileDone
 	}()
 	deps := apihttp.Deps{
 		Products:             productsRepo,
@@ -89,7 +109,7 @@ func run(log *slog.Logger) error {
 		Payments:             paymentsSvc,
 		Refunds:              refundsSvc,
 		Disputes:             disputesSvc,
-		Webhooks:             webhooks.NewProcessor(pool, cfg.StripeWebhookSecret, paymentsSvc, refundsSvc, disputesSvc),
+		Webhooks:             processor,
 		Idem:                 idem,
 		StripePublishableKey: cfg.StripePublishableKey,
 	}

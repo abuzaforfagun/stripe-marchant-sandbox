@@ -298,6 +298,10 @@ One run:
 
 It adds no new way to change state, so a run racing a webhook, or another run, can't pay, book or fulfil anything twice. Only one run happens at a time (a Postgres advisory lock), each item has its own transaction, and each step reads its work 100 rows at a time, so rows that never heal can't hold up the rest. `make reconcile` exits `0` when the report is clean, `1` when the run failed, and `2` when it found problems.
 
+## Postman collection
+
+[postman/](postman/) holds a collection that walks the whole flow against the local API: health, order, pay, confirm at Stripe, webhook, fulfilment, refunds, a declined card, a dispute, the reconciliation scenarios and the guard rails (missing or reused `Idempotency-Key`, bad webhook signature). It is in Postman's v3 YAML format: open the `postman/` folder in Postman (Local Mode), select the "Stripe merchant sandbox (local)" environment, put your `sk_test_...` key in its `stripe_secret_key` (the collection plays the customer by confirming PaymentIntents at Stripe), and run it with stripe-cli started. Local Mode writes that value into `postman/Stripe merchant sandbox (local).environment.yaml`, so empty it again before committing. The reconciliation folders need a `make reconcile` step in a terminal; each folder says when.
+
 ## Commands
 
 Run from the repo root.
@@ -333,6 +337,7 @@ backend/     Go API (module github.com/abuzaforfagun/stripe-marchant-sandbox)
   migrations/  SQL migrations (the schema documentation)
   seed/        sample products for local development
 frontend/    React + Vite app (arrives in feature 11)
+postman/     Postman collection for the whole flow
 plans/       the feature plans; start with 00-master-plan.md
 ```
 

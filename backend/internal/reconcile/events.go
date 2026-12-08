@@ -39,7 +39,7 @@ func (s *Service) replayEvents(ctx context.Context, r *Report) error {
 		}
 		res, err := s.deps.Events.Process(ctx, ev)
 		if err != nil {
-			s.itemFailed(r, "event", ev.ID, err)
+			s.itemFailed(ctx, r, "event", ev.ID, err)
 			continue
 		}
 		if res.Duplicate {

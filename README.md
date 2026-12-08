@@ -301,6 +301,20 @@ One run:
 
 It adds no new way to change state, so a run racing a webhook, or another run, can't pay, book or fulfil anything twice. Only one run happens at a time (a Postgres advisory lock), each item has its own transaction, and each step reads its work 100 rows at a time, so rows that never heal can't hold up the rest. `make reconcile` exits `0` when the report is clean, `1` when the run failed, and `2` when it found problems.
 
+## Observability and alerts
+
+The API serves Prometheus metrics on its own port (`METRICS_ADDR`, default `:2112`, reachable only inside Compose; empty turns it off). `make obs-up` starts Prometheus, Alertmanager and Grafana next to the stack:
+
+| Service | URL |
+|---|---|
+| Prometheus | http://localhost:9090 (alert rules under Alerts) |
+| Alertmanager | http://localhost:9093 (firing alerts) |
+| Grafana | http://localhost:3001 (the "Payments sandbox" dashboard; anonymous view, `admin`/`admin` to edit) |
+
+The alerts watch what fails quietly: reconciliation finding money problems, flagged webhooks, webhooks being lost or rejected, fulfilment or refunds stuck, Stripe calls with unknown outcomes, and the background workers or the reconciliation job not running. Each alert has a runbook section in [plans/10b-observability.md](plans/10b-observability.md#runbook). By default alerts only show in Alertmanager; to post them to Slack, put an incoming-webhook URL in `observability/alertmanager/slack_url` (git-ignored) and set `ALERTMANAGER_CONFIG=alertmanager.slack.yml` in `.env`.
+
+Metric labels never hold ids or personal data; ids are in the logs. Every log line of a request carries its `request_id`, and its `order_id` when there is one, down to the domain code, so `docker compose logs backend | grep <order_id>` follows one order from `/pay` through the webhook to fulfilment.
+
 ## Postman collection
 
 [postman/](postman/) holds a collection that walks the whole flow against the local API: health, order, pay, confirm at Stripe, webhook, fulfilment, refunds, a declined card, a dispute, the reconciliation scenarios and the guard rails (missing or reused `Idempotency-Key`, bad webhook signature). It is in Postman's v3 YAML format: open the `postman/` folder in Postman (Local Mode), select the "Stripe merchant sandbox (local)" environment, put your `sk_test_...` key in its `stripe_secret_key` (the collection plays the customer by confirming PaymentIntents at Stripe), and run it with stripe-cli started. Local Mode writes that value into `postman/Stripe merchant sandbox (local).environment.yaml`, so empty it again before committing. The reconciliation folders need a `make reconcile` step in a terminal; each folder says when.
@@ -335,8 +349,9 @@ Then try to break it. Each of these must leave one payment, one ledger pair and 
 | Stripe contract | The fake gateway behaves like Stripe test mode | `make test-stripe` |
 | Frontend | Idempotency keys and retries, double-click on Pay, declines, polling until the webhook (Vitest + Testing Library, API faked with MSW) | `make fe-test` |
 | End to end | The real app in Chromium against the real stack and Stripe test mode: pay, decline then pay, 3D Secure, double-click, reload, totals (Playwright) | `make e2e` |
+| Alert rules | Each alert fires when it should and stays quiet when it should not (`promtool test rules`) | `make alerts-test` |
 
-CI runs everything but the contract tests: for the frontend ESLint, TypeScript, the tests and a build; the `e2e` job on every pull request (see below); for the backend gofmt, vet, `golangci-lint`, migrations up/down/up, `go test -race`, and the concurrency tests again ten times (`-count=10`), because a race that fails one run in twenty passes a single run. The contract tests need `STRIPE_SECRET_KEY` (a test key; a live key is refused). They run by hand from the Actions tab or weekly (`stripe-contract.yml`, repository secret `STRIPE_TEST_SECRET_KEY`), never for pull requests. [plans/10-testing.md](plans/10-testing.md) maps each safety invariant to the test that guards it.
+CI runs everything but the contract tests: for the frontend ESLint, TypeScript, the tests and a build; the `e2e` job on every pull request (see below); for the backend gofmt, vet, `golangci-lint`, migrations up/down/up, the alert rule tests, `go test -race`, and the concurrency tests again ten times (`-count=10`), because a race that fails one run in twenty passes a single run. The contract tests need `STRIPE_SECRET_KEY` (a test key; a live key is refused). They run by hand from the Actions tab or weekly (`stripe-contract.yml`, repository secret `STRIPE_TEST_SECRET_KEY`), never for pull requests. [plans/10-testing.md](plans/10-testing.md) maps each safety invariant to the test that guards it.
 
 ### End-to-end tests
 
@@ -355,6 +370,8 @@ Run from the repo root.
 | `make migrate` | Apply pending database migrations |
 | `make seed` | Load the 100 sample products (needs the stack running) |
 | `make reconcile` | Run one reconciliation pass and print its report (needs the stack running) |
+| `make obs-up` / `make obs-down` | Start or stop Prometheus, Alertmanager and Grafana (needs the stack running) |
+| `make alerts-test` | Check the alert rules and run their tests with `promtool` (in Docker) |
 | `make test` | Run the Go tests |
 | `make test-race` | Run the Go tests with the race detector (needs a C compiler such as gcc) |
 | `make test-stripe` | Run the contract tests against Stripe test mode (needs `STRIPE_SECRET_KEY`) |
@@ -382,6 +399,7 @@ backend/     Go API (module github.com/abuzaforfagun/stripe-marchant-sandbox)
   cmd/reconcile  one reconciliation pass (make reconcile)
   internal/    config, db, http, products, orders, idempotency, payments, webhooks,
                ledger, outbox, fulfilment, refunds, disputes, reconcile,
+               metrics (Prometheus), logctx (ids in log lines),
                stripetest (contract tests against real Stripe, build tag `stripe`)
   migrations/  SQL migrations (the schema documentation)
   seed/        sample products for local development
@@ -389,6 +407,7 @@ frontend/    React + Vite + TypeScript app (talks to the API at VITE_API_URL)
   src/api       typed API client, RFC 7807 errors
   src/checkout  checkout page, Idempotency-Keys per cart, Payment Element form
   src/orders    order page and the polling hook
+observability/ Prometheus rules and their tests, Alertmanager and Grafana config
 postman/     Postman collection for the whole flow
 plans/       the feature plans; start with 00-master-plan.md
 ```
@@ -435,6 +454,7 @@ Features are built in order. See [plans/00-master-plan.md](plans/00-master-plan.
 | 08 | [Refunds and disputes](plans/08-refunds-and-disputes.md) (done) |
 | 09 | [Reconciliation](plans/09-reconciliation.md) (done) |
 | 10 | [Testing](plans/10-testing.md) (done) |
+| 10b | [Observability and alerts](plans/10b-observability.md) (done) |
 | 11 | [React frontend](plans/11-frontend-react.md) (done) |
 | 11b | [Browser end-to-end tests](plans/11b-e2e-tests.md) (done) |
 | 12 | [Read-only MCP server](plans/12-mcp-server.md) (draft) |

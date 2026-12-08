@@ -1,0 +1,168 @@
+# Alert rules (plans/10b-observability.md). Each alert has a runbook section in that plan, under
+# "Runbook", with the same name. Alert text uses labels only, never ids: the ids are in
+# `make reconcile` and the logs.
+#
+# Every rule has a test in alerts_test.yml (`make alerts-test`). Add one with each new rule.
+groups:
+  - name: money
+    rules:
+      - alert: ReconcileMoneyProblem
+        expr: >-
+          max by (kind) (reconcile_problems{kind=~"unbalanced_journals|payments_without_journal|over_refunded_payments|refunds_with_wrong_journals|orders_with_wrong_refund_status|amount_mismatch|flagged|money_on_unpaid_order|paid_without_payment|orphan_payment_intent"}) > 0
+        labels:
+          severity: critical
+        annotations:
+          summary: "Reconciliation found {{ $value }} {{ $labels.kind }}: money and our records may disagree."
+          runbook: plans/10b-observability.md#reconcilemoneyproblem
+
+      - alert: WebhookFlagged
+        expr: max(webhook_events_flagged) > 0
+        labels:
+          severity: critical
+        annotations:
+          summary: "{{ $value }} Stripe event(s) failed a safety check and wait for a person."
+          runbook: plans/10b-observability.md#webhookflagged
+
+      - alert: LivemodeEventSeen
+        expr: max(reconcile_problems{kind="livemode_event"}) > 0
+        labels:
+          severity: critical
+        annotations:
+          summary: "Reconciliation saw a live-mode Stripe event. Our keys are test-mode only."
+          runbook: plans/10b-observability.md#livemodeeventseen
+
+  - name: stuck
+    rules:
+      - alert: WebhookFailing
+        expr: sum by (type) (increase(webhook_events_total{result="failed"}[10m])) > 0
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.type }} webhooks keep failing (500); Stripe is retrying them."
+          runbook: plans/10b-observability.md#webhookfailing
+
+      - alert: WebhookSignatureRejected
+        expr: sum(increase(webhook_events_total{result="rejected"}[10m])) > 3
+        labels:
+          severity: warning
+        annotations:
+          summary: "Webhook signatures are being rejected: STRIPE_WEBHOOK_SECRET may not match stripe-cli."
+          runbook: plans/10b-observability.md#webhooksignaturerejected
+
+      - alert: OutboxDeadMessage
+        expr: max(outbox_dead_messages) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $value }} outbox message(s) gave up after the maximum attempts: orders paid but not fulfilled."
+          runbook: plans/10b-observability.md#outboxdeadmessage
+
+      - alert: OutboxBacklog
+        expr: max(outbox_oldest_pending_age_seconds) > 300
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "The oldest outbox message has waited {{ $value | humanizeDuration }}: fulfilment is stalling."
+          runbook: plans/10b-observability.md#outboxbacklog
+
+      - alert: RefundStuck
+        expr: max(refunds_oldest_pending_age_seconds) > 3600
+        labels:
+          severity: warning
+        annotations:
+          summary: "A refund has been pending for {{ $value | humanizeDuration }}."
+          runbook: plans/10b-observability.md#refundstuck
+
+      - alert: PaidOrderUnfulfilled
+        expr: max(reconcile_problems{kind="unfulfilled_orders"}) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $value }} order(s) paid over an hour ago have no fulfilment."
+          runbook: plans/10b-observability.md#paidorderunfulfilled
+
+      - alert: StripeUnknownOutcomes
+        expr: sum by (operation) (increase(stripe_requests_total{outcome="unknown"}[10m])) > 5
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Stripe {{ $labels.operation }} calls keep ending with an unknown outcome (timeout, network, 5xx)."
+          runbook: plans/10b-observability.md#stripeunknownoutcomes
+
+      - alert: ReconcileHealing
+        expr: sum by (kind) (increase(reconcile_healed_total[1h])) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: "Reconciliation healed {{ $labels.kind }} rows a webhook should have: webhooks are being lost."
+          runbook: plans/10b-observability.md#reconcilehealing
+
+      - alert: ReconcileItemErrors
+        expr: max(reconcile_problems{kind="item_errors"}) > 0
+        for: 25m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Reconciliation items keep failing, run after run."
+          runbook: plans/10b-observability.md#reconcileitemerrors
+
+      - alert: HighServerErrorRate
+        expr: >-
+          sum(rate(http_requests_total{status=~"5.."}[5m])) / sum(rate(http_requests_total[5m])) > 0.05
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $value | humanizePercentage }} of API requests fail with 5xx."
+          runbook: plans/10b-observability.md#highservererrorrate
+
+  - name: down
+    rules:
+      - alert: BackendDown
+        expr: up{job="backend"} == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Prometheus cannot scrape the backend."
+          runbook: plans/10b-observability.md#backenddown
+
+      # Fires 30m (3 x the default RECONCILE_INTERVAL of 10m) after the last good run, or 30m
+      # after start if none. With RECONCILE_INTERVAL=0 (job off) it fires on purpose.
+      - alert: ReconcileNotRunning
+        expr: >-
+          (time() - reconcile_last_success_timestamp_seconds > 1800)
+          and (time() - process_start_time_seconds > 1800)
+        labels:
+          severity: critical
+        annotations:
+          summary: "No successful reconciliation run in the last 30 minutes."
+          runbook: plans/10b-observability.md#reconcilenotrunning
+
+      - alert: ReconcileRunFailed
+        expr: sum(increase(reconcile_runs_total{result="failed"}[30m])) > 0
+        labels:
+          severity: critical
+        annotations:
+          summary: "A reconciliation run failed (a step could not run)."
+          runbook: plans/10b-observability.md#reconcilerunfailed
+
+      - alert: WorkerStalled
+        expr: time() - worker_last_tick_timestamp_seconds{worker=~"outbox|refund_sweeper"} > 180
+        labels:
+          severity: critical
+        annotations:
+          summary: "The {{ $labels.worker }} worker has not looped for {{ $value | humanizeDuration }}."
+          runbook: plans/10b-observability.md#workerstalled
+
+      - alert: DatabaseStatsUnavailable
+        expr: db_stats_scrape_success == 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "The backend cannot read its database gauges: the stuck-work alerts are blind."
+          runbook: plans/10b-observability.md#databasestatsunavailable

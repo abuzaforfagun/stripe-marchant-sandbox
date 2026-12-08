@@ -1,0 +1,20 @@
+# Default Alertmanager config (plans/10b-observability.md): alerts show in the Alertmanager UI
+# (http://localhost:9093) and go nowhere else. For Slack, see alertmanager.slack.yml.
+route:
+  receiver: ui-only
+  group_by: [alertname]
+  group_wait: 30s
+  group_interval: 5m
+  repeat_interval: 4h
+  routes:
+    - matchers: [severity="critical"]
+      receiver: ui-only
+      repeat_interval: 1h
+
+# While the backend is down, every alert computed from its metrics is noise.
+inhibit_rules:
+  - source_matchers: [alertname="BackendDown"]
+    target_matchers: [alertname!="BackendDown"]
+
+receivers:
+  - name: ui-only

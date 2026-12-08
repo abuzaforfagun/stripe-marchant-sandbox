@@ -19,6 +19,7 @@ No new product code. If an audit gap turns out to be a real bug, fix it in the o
 | End to end (from 11b) | The whole flow in a real browser with real Stripe test mode: pay, decline then pay, 3DS, double-click Pay, reload, totals | `frontend/e2e/`, Playwright | yes, `e2e` job (required) |
 | Frontend (from 11) | Idempotency keys per cart, retries with the same key, one confirm per double-click, declines, polling until a final order status | `frontend/src/**/*.test.ts(x)`, Vitest + Testing Library + MSW | yes, `frontend` job |
 | Manual walkthrough | The whole flow with each test card, in a browser or Postman | README + `postman/` | no |
+| Alert rules (10b) | Each alert fires and stays quiet when it should; every alert has a test and a runbook; no metric label holds an id or personal data | `observability/prometheus/alerts_test.yml` (promtool), `internal/metrics` (`TestEveryAlertHasTestAndRunbook`, `checkLabelsSafe`) | yes |
 
 Rules for the existing layers (the `testing` skill has the how-to):
 - Money tests use `BIGINT` minor units. No float appears in a test, except to prove a float is refused.

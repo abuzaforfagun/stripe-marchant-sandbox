@@ -55,13 +55,13 @@ func (h *Handler) Handle(ctx context.Context, q db.DBTX, m outbox.Message) error
 		return err
 	}
 	if n == 0 {
-		h.log.Info("order already fulfilled", "order_id", m.OrderID)
+		h.log.InfoContext(ctx, "order already fulfilled", "order_id", m.OrderID)
 		return nil
 	}
 	// The simulated fulfilment: a log line and a confirmation email.
 	if err := h.email.SendOrderConfirmation(ctx, m.OrderID); err != nil {
 		return fmt.Errorf("fulfilment: email for order %s: %w", m.OrderID, err)
 	}
-	h.log.Info("order fulfilled", "order_id", m.OrderID)
+	h.log.InfoContext(ctx, "order fulfilled", "order_id", m.OrderID)
 	return nil
 }

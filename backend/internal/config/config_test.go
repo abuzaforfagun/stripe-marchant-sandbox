@@ -1,6 +1,7 @@
 package config_test
 
 import (
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -103,5 +104,27 @@ func TestLoadReconcileSettings(t *testing.T) {
 				t.Fatalf("%s=%s accepted", key, bad)
 			}
 		})
+	}
+}
+
+func TestLoadMetricsAddr(t *testing.T) {
+	t.Setenv("DATABASE_URL", "postgres://x")
+	t.Setenv("ALLOWED_ORIGIN", "http://localhost:5173")
+	t.Setenv("STRIPE_SECRET_KEY", "sk_test_abc")
+	t.Setenv("STRIPE_PUBLISHABLE_KEY", "pk_test_abc")
+	t.Setenv("STRIPE_WEBHOOK_SECRET", "whsec_abc")
+
+	t.Setenv("METRICS_ADDR", "") // t.Setenv restores it; unset it for the default case
+	os.Unsetenv("METRICS_ADDR")
+	if cfg, err := config.Load(); err != nil || cfg.MetricsAddr != ":2112" {
+		t.Fatalf("default: %q %v", cfg.MetricsAddr, err)
+	}
+	t.Setenv("METRICS_ADDR", ":9999")
+	if cfg, err := config.Load(); err != nil || cfg.MetricsAddr != ":9999" {
+		t.Fatalf("set: %q %v", cfg.MetricsAddr, err)
+	}
+	t.Setenv("METRICS_ADDR", "")
+	if cfg, err := config.Load(); err != nil || cfg.MetricsAddr != "" {
+		t.Fatalf("empty should turn metrics off: %q %v", cfg.MetricsAddr, err)
 	}
 }

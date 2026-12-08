@@ -12,11 +12,13 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/google/uuid"
 	"github.com/stripe/stripe-go/v87"
 	"github.com/stripe/stripe-go/v87/webhook"
 
 	"github.com/abuzaforfagun/stripe-marchant-sandbox/internal/db"
 	"github.com/abuzaforfagun/stripe-marchant-sandbox/internal/disputes"
+	"github.com/abuzaforfagun/stripe-marchant-sandbox/internal/logctx"
 	"github.com/abuzaforfagun/stripe-marchant-sandbox/internal/payments"
 	"github.com/abuzaforfagun/stripe-marchant-sandbox/internal/refunds"
 )
@@ -96,6 +98,10 @@ type Result struct {
 	Duplicate bool   // already received earlier; nothing was done
 	Status    string // stored status, empty for a duplicate
 	Detail    string // why the event was flagged
+	// OrderID is the object's metadata.order_id when it is a UUID (our PaymentIntents and
+	// refunds carry it), else empty. For logs only: it is read from the payload, which is never
+	// trusted for state.
+	OrderID string
 }
 
 type Processor struct {
@@ -142,7 +148,11 @@ func (p *Processor) Process(ctx context.Context, ev stripe.Event) (Result, error
 // process dedupes, dispatches and stores one event in one transaction. payload is the event body
 // to store (stripped of secrets and personal data below).
 func (p *Processor) process(ctx context.Context, ev stripe.Event, payload []byte) (Result, error) {
-	res := Result{EventID: ev.ID, Type: string(ev.Type)}
+	res := Result{EventID: ev.ID, Type: string(ev.Type), OrderID: metadataOrderID(ev)}
+	ctx = logctx.With(ctx, "event_id", ev.ID, "event_type", string(ev.Type))
+	if res.OrderID != "" {
+		ctx = logctx.With(ctx, "order_id", res.OrderID)
+	}
 
 	tx, err := p.pool.BeginTx(ctx, nil)
 	if err != nil {
@@ -267,4 +277,14 @@ func eventStatus(outcome, detail string) (string, string, error) {
 	default:
 		return StatusFlagged, detail, nil
 	}
+}
+
+// metadataOrderID returns the event object's metadata.order_id if it is a UUID, else "".
+func metadataOrderID(ev stripe.Event) string {
+	md, _ := ev.Data.Object["metadata"].(map[string]any)
+	id, _ := md["order_id"].(string)
+	if _, err := uuid.Parse(id); err != nil {
+		return ""
+	}
+	return id
 }

@@ -30,6 +30,6 @@ func writeProblem(c *gin.Context, status int, detail string) {
 
 // serverError logs an unexpected error with the request id and returns a bare 500.
 func serverError(c *gin.Context, log *slog.Logger, err error) {
-	log.Error("request failed", "request_id", c.GetString("request_id"), "error", err)
+	log.ErrorContext(c.Request.Context(), "request failed", "error", err)
 	writeProblem(c, http.StatusInternalServerError, "")
 }

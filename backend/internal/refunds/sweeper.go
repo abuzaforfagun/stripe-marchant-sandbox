@@ -25,6 +25,12 @@ const StuckAfter = 2 * time.Minute
 // Each row is handled in its own transaction; it returns how many rows it finished and the first
 // error. A row whose Stripe outcome is still unknown stays pending for the next run.
 func (s *Service) RetryStuck(ctx context.Context) (int, error) {
+	return s.retryStuck(ctx, nil)
+}
+
+// retryStuck is RetryStuck calling onTick (if not nil) after each row, so a long pass still
+// shows the sweeper alive (plans/10b).
+func (s *Service) retryStuck(ctx context.Context, onTick func()) (int, error) {
 	rows, err := s.pool.QueryContext(ctx,
 		`SELECT id::text, order_id::text, payment_id::text FROM refunds
 		 WHERE status = 'pending' AND stripe_refund_id IS NULL AND created_at < now() - make_interval(secs => $1)
@@ -50,9 +56,12 @@ func (s *Service) RetryStuck(ctx context.Context) (int, error) {
 	done := 0
 	var firstErr error
 	for _, st := range todo {
+		if onTick != nil {
+			onTick()
+		}
 		ok, err := s.retryOne(ctx, st.id, st.orderID, st.paymentID)
 		if err != nil {
-			s.log.Warn("stuck refund not finished", "refund_id", st.id, "error", err)
+			s.log.WarnContext(ctx, "stuck refund not finished", "refund_id", st.id, "error", err)
 			if firstErr == nil {
 				firstErr = err
 			}
@@ -124,19 +133,27 @@ func (s *Service) findOrCreate(ctx context.Context, tx db.DBTX, row Row) (Row, e
 	return s.attachAndApply(ctx, tx, row, r)
 }
 
-// RunSweeper calls RetryStuck every interval until ctx ends.
-func (s *Service) RunSweeper(ctx context.Context, every time.Duration) {
+// RunSweeper calls RetryStuck every interval until ctx ends. onTick, if not nil, is a heartbeat
+// (plans/10b): called at the start, after each refund of a pass, and after every pass, so a long
+// pass over a backlog does not look like a stalled sweeper.
+func (s *Service) RunSweeper(ctx context.Context, every time.Duration, onTick func()) {
 	t := time.NewTicker(every)
 	defer t.Stop()
+	if onTick != nil {
+		onTick()
+	}
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-t.C:
-			if n, err := s.RetryStuck(ctx); err != nil && ctx.Err() == nil {
-				s.log.Error("refund sweeper", "finished", n, "error", err)
+			if n, err := s.retryStuck(ctx, onTick); err != nil && ctx.Err() == nil {
+				s.log.ErrorContext(ctx, "refund sweeper", "finished", n, "error", err)
 			} else if n > 0 {
-				s.log.Info("refund sweeper", "finished", n)
+				s.log.InfoContext(ctx, "refund sweeper", "finished", n)
+			}
+			if onTick != nil {
+				onTick()
 			}
 		}
 	}

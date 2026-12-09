@@ -1,0 +1,371 @@
+# Unit tests for alerts.yml: `make alerts-test` (promtool test rules). Every alert has a case
+# that fires it and one that keeps it quiet.
+rule_files:
+  - alerts.yml
+
+evaluation_interval: 1m
+
+tests:
+  # ---------------------------------------------------------------- money
+  - name: reconcile money problems fire per kind; waiting kinds do not
+    interval: 1m
+    input_series:
+      - series: 'reconcile_problems{job="backend",instance="b",kind="amount_mismatch"}'
+        values: '0 0 2 2'
+      - series: 'reconcile_problems{job="backend",instance="b",kind="unbalanced_journals"}'
+        values: '0 0 0 0'
+      - series: 'reconcile_problems{job="backend",instance="b",kind="stuck_refunds"}'
+        values: '5 5 5 5'
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: ReconcileMoneyProblem
+        exp_alerts: []
+      - eval_time: 3m
+        alertname: ReconcileMoneyProblem
+        exp_alerts:
+          - exp_labels: {severity: critical, kind: amount_mismatch}
+            exp_annotations:
+              summary: "Reconciliation found 2 amount_mismatch: money and our records may disagree."
+              runbook: plans/10b-observability.md#reconcilemoneyproblem
+
+  - name: flagged webhook events
+    interval: 1m
+    input_series:
+      - series: 'webhook_events_flagged{job="backend",instance="b"}'
+        values: '0 0 1 1'
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: WebhookFlagged
+        exp_alerts: []
+      - eval_time: 3m
+        alertname: WebhookFlagged
+        exp_alerts:
+          - exp_labels: {severity: critical}
+            exp_annotations:
+              summary: "1 Stripe event(s) failed a safety check and wait for a person."
+              runbook: plans/10b-observability.md#webhookflagged
+
+  - name: livemode event
+    interval: 1m
+    input_series:
+      - series: 'reconcile_problems{job="backend",instance="b",kind="livemode_event"}'
+        values: '0 0 1'
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: LivemodeEventSeen
+        exp_alerts: []
+      - eval_time: 2m
+        alertname: LivemodeEventSeen
+        exp_alerts:
+          - exp_labels: {severity: critical}
+            exp_annotations:
+              summary: "Reconciliation saw a live-mode Stripe event. Our keys are test-mode only."
+              runbook: plans/10b-observability.md#livemodeeventseen
+
+  # ---------------------------------------------------------------- stuck
+  - name: webhooks failing for 10 minutes
+    interval: 1m
+    input_series:
+      # One failure every minute from minute 1.
+      - series: 'webhook_events_total{job="backend",instance="b",type="payment_intent.succeeded",result="failed"}'
+        values: '0+1x30'
+      - series: 'webhook_events_total{job="backend",instance="b",type="refund.updated",result="failed"}'
+        values: '0x30'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: WebhookFailing
+        exp_alerts: []
+      - eval_time: 15m
+        alertname: WebhookFailing
+        exp_alerts:
+          - exp_labels: {severity: warning, type: payment_intent.succeeded}
+            exp_annotations:
+              summary: "payment_intent.succeeded webhooks keep failing (500); Stripe is retrying them."
+              runbook: plans/10b-observability.md#webhookfailing
+
+  - name: rejected webhook signatures
+    interval: 1m
+    input_series:
+      - series: 'webhook_events_total{job="backend",instance="b",type="unknown",result="rejected"}'
+        values: '0 1 2 3 3 3 8'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: WebhookSignatureRejected
+        exp_alerts: []
+      - eval_time: 6m
+        alertname: WebhookSignatureRejected
+        exp_alerts:
+          - exp_labels: {severity: warning}
+            exp_annotations:
+              summary: "Webhook signatures are being rejected: STRIPE_WEBHOOK_SECRET may not match stripe-cli."
+              runbook: plans/10b-observability.md#webhooksignaturerejected
+
+  - name: dead outbox message
+    interval: 1m
+    input_series:
+      - series: 'outbox_dead_messages{job="backend",instance="b"}'
+        values: '0 0 1'
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: OutboxDeadMessage
+        exp_alerts: []
+      - eval_time: 2m
+        alertname: OutboxDeadMessage
+        exp_alerts:
+          - exp_labels: {severity: warning}
+            exp_annotations:
+              summary: "1 outbox message(s) gave up after the maximum attempts: orders paid but not fulfilled."
+              runbook: plans/10b-observability.md#outboxdeadmessage
+
+  - name: outbox backlog older than 5 minutes for 5 minutes
+    interval: 1m
+    input_series:
+      # Ages in seconds: young, then a message stuck from minute 0 onwards.
+      - series: 'outbox_oldest_pending_age_seconds{job="backend",instance="b"}'
+        values: '0 1 2 360+60x10'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: OutboxBacklog
+        exp_alerts: []
+      - eval_time: 9m
+        alertname: OutboxBacklog
+        exp_alerts:
+          - exp_labels: {severity: warning}
+            exp_annotations:
+              summary: "The oldest outbox message has waited 12m 0s: fulfilment is stalling."
+              runbook: plans/10b-observability.md#outboxbacklog
+
+  - name: refund pending over an hour
+    interval: 1m
+    input_series:
+      - series: 'refunds_oldest_pending_age_seconds{job="backend",instance="b"}'
+        values: '3000 3600 3700'
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: RefundStuck
+        exp_alerts: []
+      - eval_time: 2m
+        alertname: RefundStuck
+        exp_alerts:
+          - exp_labels: {severity: warning}
+            exp_annotations:
+              summary: "A refund has been pending for 1h 1m 40s."
+              runbook: plans/10b-observability.md#refundstuck
+
+  - name: paid order without fulfilment
+    interval: 1m
+    input_series:
+      - series: 'reconcile_problems{job="backend",instance="b",kind="unfulfilled_orders"}'
+        values: '0 1'
+    alert_rule_test:
+      - eval_time: 0m
+        alertname: PaidOrderUnfulfilled
+        exp_alerts: []
+      - eval_time: 1m
+        alertname: PaidOrderUnfulfilled
+        exp_alerts:
+          - exp_labels: {severity: warning}
+            exp_annotations:
+              summary: "1 order(s) paid over an hour ago have no fulfilment."
+              runbook: plans/10b-observability.md#paidorderunfulfilled
+
+  - name: stripe unknown outcomes
+    interval: 1m
+    input_series:
+      # One timeout a minute on create_refund; a single one on get_payment_intent.
+      - series: 'stripe_requests_total{job="backend",instance="b",operation="create_refund",outcome="unknown"}'
+        values: '0+1x30'
+      - series: 'stripe_requests_total{job="backend",instance="b",operation="get_payment_intent",outcome="unknown"}'
+        values: '0 1x30'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: StripeUnknownOutcomes
+        exp_alerts: []
+      - eval_time: 15m
+        alertname: StripeUnknownOutcomes
+        exp_alerts:
+          - exp_labels: {severity: warning, operation: create_refund}
+            exp_annotations:
+              summary: "Stripe create_refund calls keep ending with an unknown outcome (timeout, network, 5xx)."
+              runbook: plans/10b-observability.md#stripeunknownoutcomes
+
+  - name: reconciliation healed a lost webhook
+    interval: 1m
+    input_series:
+      - series: 'reconcile_healed_total{job="backend",instance="b",kind="payment"}'
+        values: '0 0 0 1 1'
+      - series: 'reconcile_healed_total{job="backend",instance="b",kind="refund"}'
+        values: '0 0 0 0 0'
+    alert_rule_test:
+      - eval_time: 2m
+        alertname: ReconcileHealing
+        exp_alerts: []
+      - eval_time: 4m
+        alertname: ReconcileHealing
+        exp_alerts:
+          - exp_labels: {severity: warning, kind: payment}
+            exp_annotations:
+              summary: "Reconciliation healed payment rows a webhook should have: webhooks are being lost."
+              runbook: plans/10b-observability.md#reconcilehealing
+
+  - name: reconcile item errors that persist
+    interval: 1m
+    input_series:
+      - series: 'reconcile_problems{job="backend",instance="b",kind="item_errors"}'
+        values: '1x40'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: ReconcileItemErrors
+        exp_alerts: []
+      - eval_time: 30m
+        alertname: ReconcileItemErrors
+        exp_alerts:
+          - exp_labels: {severity: warning}
+            exp_annotations:
+              summary: "Reconciliation items keep failing, run after run."
+              runbook: plans/10b-observability.md#reconcileitemerrors
+
+  - name: high 5xx rate
+    interval: 1m
+    input_series:
+      # 100 requests a minute; 10 a minute fail from minute 0.
+      - series: 'http_requests_total{job="backend",instance="b",route="/orders",method="POST",status="201"}'
+        values: '0+90x20'
+      - series: 'http_requests_total{job="backend",instance="b",route="/orders",method="POST",status="500"}'
+        values: '0+10x20'
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: HighServerErrorRate
+        exp_alerts:
+          - exp_labels: {severity: warning}
+            exp_annotations:
+              summary: "10% of API requests fail with 5xx."
+              runbook: plans/10b-observability.md#highservererrorrate
+
+  - name: low 5xx rate stays quiet
+    interval: 1m
+    input_series:
+      - series: 'http_requests_total{job="backend",instance="b",route="/orders",method="POST",status="201"}'
+        values: '0+99x20'
+      - series: 'http_requests_total{job="backend",instance="b",route="/orders",method="POST",status="500"}'
+        values: '0+1x20'
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: HighServerErrorRate
+        exp_alerts: []
+
+  # ---------------------------------------------------------------- down
+  - name: backend down
+    interval: 1m
+    input_series:
+      - series: 'up{job="backend",instance="b"}'
+        values: '1 1 0 0 0'
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: BackendDown
+        exp_alerts: []
+      - eval_time: 4m
+        alertname: BackendDown
+        exp_alerts:
+          - exp_labels: {severity: critical, job: backend, instance: b}
+            exp_annotations:
+              summary: "Prometheus cannot scrape the backend."
+              runbook: plans/10b-observability.md#backenddown
+
+  - name: reconciliation not running
+    interval: 1m
+    input_series:
+      # Process started at t=0. A good run at minute 10, then none.
+      - series: 'process_start_time_seconds{job="backend",instance="b"}'
+        values: '0x60'
+      - series: 'reconcile_last_success_timestamp_seconds{job="backend",instance="b"}'
+        values: '0x9 600x50'
+    alert_rule_test:
+      # Young process, no run yet: quiet.
+      - eval_time: 9m
+        alertname: ReconcileNotRunning
+        exp_alerts: []
+      # 25 minutes after the last good run: quiet.
+      - eval_time: 35m
+        alertname: ReconcileNotRunning
+        exp_alerts: []
+      - eval_time: 45m
+        alertname: ReconcileNotRunning
+        exp_alerts:
+          - exp_labels: {severity: critical, job: backend, instance: b}
+            exp_annotations:
+              summary: "No successful reconciliation run in the last 30 minutes."
+              runbook: plans/10b-observability.md#reconcilenotrunning
+
+  - name: reconciliation never ran since start
+    interval: 1m
+    input_series:
+      - series: 'process_start_time_seconds{job="backend",instance="b"}'
+        values: '0x40'
+      - series: 'reconcile_last_success_timestamp_seconds{job="backend",instance="b"}'
+        values: '0x40'
+    alert_rule_test:
+      - eval_time: 29m
+        alertname: ReconcileNotRunning
+        exp_alerts: []
+      - eval_time: 31m
+        alertname: ReconcileNotRunning
+        exp_alerts:
+          - exp_labels: {severity: critical, job: backend, instance: b}
+            exp_annotations:
+              summary: "No successful reconciliation run in the last 30 minutes."
+              runbook: plans/10b-observability.md#reconcilenotrunning
+
+  - name: reconciliation run failed
+    interval: 1m
+    input_series:
+      - series: 'reconcile_runs_total{job="backend",instance="b",result="failed"}'
+        values: '0 0 0 1 1'
+    alert_rule_test:
+      - eval_time: 2m
+        alertname: ReconcileRunFailed
+        exp_alerts: []
+      - eval_time: 4m
+        alertname: ReconcileRunFailed
+        exp_alerts:
+          - exp_labels: {severity: critical}
+            exp_annotations:
+              summary: "A reconciliation run failed (a step could not run)."
+              runbook: plans/10b-observability.md#reconcilerunfailed
+
+  - name: stalled worker
+    interval: 1m
+    input_series:
+      # The outbox worker ticks every minute until minute 5, then stops. The sweeper keeps ticking.
+      - series: 'worker_last_tick_timestamp_seconds{job="backend",instance="b",worker="outbox"}'
+        values: '0+60x5 300x10'
+      - series: 'worker_last_tick_timestamp_seconds{job="backend",instance="b",worker="refund_sweeper"}'
+        values: '0+60x15'
+    alert_rule_test:
+      - eval_time: 7m
+        alertname: WorkerStalled
+        exp_alerts: []
+      - eval_time: 9m
+        alertname: WorkerStalled
+        exp_alerts:
+          - exp_labels: {severity: critical, job: backend, instance: b, worker: outbox}
+            exp_annotations:
+              summary: "The outbox worker has not looped for 4m 0s."
+              runbook: plans/10b-observability.md#workerstalled
+
+  - name: database gauges unavailable
+    interval: 1m
+    input_series:
+      - series: 'db_stats_scrape_success{job="backend",instance="b"}'
+        values: '1 1 0 0 0 0 0 0 0'
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: DatabaseStatsUnavailable
+        exp_alerts: []
+      - eval_time: 8m
+        alertname: DatabaseStatsUnavailable
+        exp_alerts:
+          - exp_labels: {severity: warning, job: backend, instance: b}
+            exp_annotations:
+              summary: "The backend cannot read its database gauges: the stuck-work alerts are blind."
+              runbook: plans/10b-observability.md#databasestatsunavailable

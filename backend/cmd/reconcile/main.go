@@ -17,6 +17,7 @@ import (
 	"github.com/abuzaforfagun/stripe-marchant-sandbox/internal/db"
 	"github.com/abuzaforfagun/stripe-marchant-sandbox/internal/disputes"
 	"github.com/abuzaforfagun/stripe-marchant-sandbox/internal/ledger"
+	"github.com/abuzaforfagun/stripe-marchant-sandbox/internal/logctx"
 	"github.com/abuzaforfagun/stripe-marchant-sandbox/internal/orders"
 	"github.com/abuzaforfagun/stripe-marchant-sandbox/internal/outbox"
 	"github.com/abuzaforfagun/stripe-marchant-sandbox/internal/payments"
@@ -28,7 +29,7 @@ import (
 
 func main() {
 	// Logs go to stderr so stdout holds only the report.
-	log := slog.New(slog.NewJSONHandler(os.Stderr, nil))
+	log := slog.New(logctx.NewHandler(slog.NewJSONHandler(os.Stderr, nil)))
 	os.Exit(run(log))
 }
 

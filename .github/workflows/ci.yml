@@ -60,6 +60,12 @@ jobs:
           TEST_DATABASE_URL: ${{ env.DB_URL }}
         run: go test -race -count=1 ./...
 
+      - name: Alert rules (promtool check + unit tests)
+        working-directory: observability/prometheus
+        run: |
+          docker run --rm -v "$PWD:/rules" -w /rules --entrypoint promtool prom/prometheus:v3.5.0 check rules alerts.yml
+          docker run --rm -v "$PWD:/rules" -w /rules --entrypoint promtool prom/prometheus:v3.5.0 test rules alerts_test.yml
+
       # A race that fails one run in twenty passes a single run. Never lower the count to hide one.
       - name: Concurrency tests, repeated
         env:

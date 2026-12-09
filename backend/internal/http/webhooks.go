@@ -9,6 +9,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 
+	"github.com/abuzaforfagun/stripe-marchant-sandbox/internal/logctx"
 	"github.com/abuzaforfagun/stripe-marchant-sandbox/internal/webhooks"
 )
 
@@ -37,25 +38,31 @@ func registerWebhookRoutes(r *gin.Engine, d Deps, log *slog.Logger) {
 			writeProblem(c, http.StatusBadRequest, "could not read body")
 			return
 		}
-		res, err := d.Webhooks.Handle(c.Request.Context(), payload, c.GetHeader("Stripe-Signature"))
-		rid := c.GetString("request_id")
-		switch {
-		case errors.Is(err, webhooks.ErrInvalidSignature):
-			log.Warn("webhook rejected", "request_id", rid, "error", err)
+		ctx := c.Request.Context()
+		res, err := d.Webhooks.Handle(ctx, payload, c.GetHeader("Stripe-Signature"))
+		if errors.Is(err, webhooks.ErrInvalidSignature) {
+			log.WarnContext(ctx, "webhook rejected", "error", err)
 			writeProblem(c, http.StatusBadRequest, "invalid Stripe-Signature")
 			return
+		}
+		ctx = logctx.With(ctx, "event_id", res.EventID, "event_type", res.Type)
+		if res.OrderID != "" {
+			ctx = logctx.With(ctx, "order_id", res.OrderID)
+		}
+		// The access log is written after this handler, with the request's context: give it the
+		// event and order ids too.
+		c.Request = c.Request.WithContext(ctx)
+		switch {
 		case err != nil:
-			log.Error("webhook failed", "request_id", rid, "event_id", res.EventID, "type", res.Type, "error", err)
+			log.ErrorContext(ctx, "webhook failed", "error", err)
 			writeProblem(c, http.StatusInternalServerError, "")
 			return
-		}
-		switch {
 		case res.Duplicate:
-			log.Info("webhook duplicate", "request_id", rid, "event_id", res.EventID, "type", res.Type)
+			log.InfoContext(ctx, "webhook duplicate")
 		case res.Status == webhooks.StatusFlagged:
-			log.Error("webhook flagged for review", "request_id", rid, "event_id", res.EventID, "type", res.Type, "detail", res.Detail)
+			log.ErrorContext(ctx, "webhook flagged for review", "detail", res.Detail)
 		default:
-			log.Info("webhook handled", "request_id", rid, "event_id", res.EventID, "type", res.Type, "status", res.Status)
+			log.InfoContext(ctx, "webhook handled", "status", res.Status)
 		}
 		c.JSON(http.StatusOK, gin.H{"received": true})
 	})

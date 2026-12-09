@@ -85,7 +85,7 @@ func (s *Service) syncStuck(ctx context.Context, r *Report) error {
 	for _, k := range s.stuckKinds() {
 		err := s.eachPage(ctx, k.list, s.cfg.StuckAfter, func(id string) {
 			if err := s.syncOne(ctx, r, k, id); err != nil {
-				s.itemFailed(r, k.name, id, err)
+				s.itemFailed(ctx, r, k.name, id, err)
 			}
 		})
 		if err != nil {
@@ -120,7 +120,7 @@ func (s *Service) syncOne(ctx context.Context, r *Report, k stuckKind, id string
 	if flag != "" {
 		// There is no event row to store the flag on, so it goes into the report.
 		r.addFlag(Flag{Kind: k.name, ID: id, Detail: flag})
-		s.log.Error("reconcile flagged for review", "kind", k.name, "id", id, "detail", flag)
+		s.log.ErrorContext(ctx, "reconcile flagged for review", "kind", k.name, "id", id, "detail", flag)
 	}
 	return nil
 }

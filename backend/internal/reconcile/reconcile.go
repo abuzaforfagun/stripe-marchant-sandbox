@@ -18,11 +18,13 @@ import (
 	"log/slog"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/stripe/stripe-go/v87"
 
 	"github.com/abuzaforfagun/stripe-marchant-sandbox/internal/db"
 	"github.com/abuzaforfagun/stripe-marchant-sandbox/internal/disputes"
 	"github.com/abuzaforfagun/stripe-marchant-sandbox/internal/ledger"
+	"github.com/abuzaforfagun/stripe-marchant-sandbox/internal/logctx"
 	"github.com/abuzaforfagun/stripe-marchant-sandbox/internal/orders"
 	"github.com/abuzaforfagun/stripe-marchant-sandbox/internal/payments"
 	"github.com/abuzaforfagun/stripe-marchant-sandbox/internal/refunds"
@@ -97,6 +99,9 @@ type Config struct {
 	EventLookback time.Duration
 	// OrderExpiry: how old an unpaid order must be before step 4 expires it.
 	OrderExpiry time.Duration
+	// OnRun, if set, is told about every run RunAndLog makes (the server records metrics with
+	// it, plans/10b), except one cut short by shutdown.
+	OnRun func(Report, error)
 }
 
 type Service struct {
@@ -163,16 +168,21 @@ func (s *Service) RunLoop(ctx context.Context, every time.Duration) {
 // RunAndLog runs one pass and logs its report as a single JSON line: warn when it found
 // problems, info when clean.
 func (s *Service) RunAndLog(ctx context.Context) (Report, error) {
+	// Every line this run logs carries its run_id.
+	ctx = logctx.With(ctx, "run_id", uuid.NewString())
 	r, err := s.Run(ctx)
+	if s.cfg.OnRun != nil && ctx.Err() == nil {
+		s.cfg.OnRun(r, err)
+	}
 	switch {
 	case errors.Is(err, ErrAlreadyRunning):
-		s.log.Info("reconcile skipped: already running")
+		s.log.InfoContext(ctx, "reconcile skipped: already running")
 	case err != nil && ctx.Err() == nil:
-		s.log.Error("reconcile failed", "error", err, "report", r)
+		s.log.ErrorContext(ctx, "reconcile failed", "error", err, "report", r)
 	case r.HasProblems():
-		s.log.Warn("reconcile report", "report", r)
+		s.log.WarnContext(ctx, "reconcile report", "report", r)
 	case err == nil:
-		s.log.Info("reconcile report", "report", r)
+		s.log.InfoContext(ctx, "reconcile report", "report", r)
 	}
 	return r, err
 }
@@ -196,9 +206,9 @@ func (s *Service) inTx(ctx context.Context, fn func(tx *sql.Tx) error) error {
 
 // itemFailed logs a failed item and counts it. The item is tried again on the next run.
 // Errors from the gateway are safe to log (they never wrap a raw *stripe.Error).
-func (s *Service) itemFailed(r *Report, what, id string, err error) {
+func (s *Service) itemFailed(ctx context.Context, r *Report, what, id string, err error) {
 	r.Did.Errors++
-	s.log.Warn("reconcile item failed", "item", what, "id", id, "error", err)
+	s.log.WarnContext(ctx, "reconcile item failed", "item", what, "id", id, "error", err)
 }
 
 // eachPage calls fn for every row of query, oldest first, reading pageSize rows at a time.

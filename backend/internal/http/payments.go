@@ -95,7 +95,7 @@ func registerPaymentRoutes(r *gin.Engine, d Deps, log *slog.Logger) {
 }
 
 func gatewayError(c *gin.Context, log *slog.Logger, err error) {
-	log.Error("payment provider error", "request_id", c.GetString("request_id"), "error", err)
+	log.ErrorContext(c.Request.Context(), "payment provider error", "error", err)
 	c.Header("Retry-After", "1")
 	writeProblem(c, http.StatusBadGateway, "the payment provider could not be reached; retry with the same Idempotency-Key")
 }

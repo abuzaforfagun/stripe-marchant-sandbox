@@ -68,5 +68,48 @@ services:
     depends_on:
       - backend
 
+  # Observability (plans/10b): `make obs-up` starts these with `--profile obs`. The backend's
+  # /metrics listener (backend:2112) is reached only inside Compose.
+  prometheus:
+    image: prom/prometheus:v3.5.0
+    profiles: ["obs"]
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.retention.time=7d
+    volumes:
+      - ./observability/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./observability/prometheus/alerts.yml:/etc/prometheus/alerts.yml:ro
+      - promdata:/prometheus
+    ports:
+      - "9090:9090"
+
+  alertmanager:
+    image: prom/alertmanager:v0.28.1
+    profiles: ["obs"]
+    # ALERTMANAGER_CONFIG=alertmanager.slack.yml also posts to Slack (see that file).
+    command:
+      - --config.file=/etc/alertmanager/${ALERTMANAGER_CONFIG:-alertmanager.yml}
+    volumes:
+      - ./observability/alertmanager:/etc/alertmanager:ro
+    ports:
+      - "9093:9093"
+
+  grafana:
+    image: grafana/grafana:12.1.0
+    profiles: ["obs"]
+    environment:
+      # Local sandbox only: anonymous viewers, admin/admin to edit.
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /var/lib/grafana/dashboards/payments.json
+    volumes:
+      - ./observability/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./observability/grafana/dashboards:/var/lib/grafana/dashboards:ro
+    ports:
+      - "3001:3000"
+    depends_on:
+      - prometheus
+
 volumes:
   pgdata:
+  promdata:

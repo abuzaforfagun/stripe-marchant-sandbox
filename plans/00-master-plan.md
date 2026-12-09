@@ -50,6 +50,7 @@ The versioned golang-migrate migrations in `backend/migrations/` are the only sc
 | 08 | [08-refunds-and-disputes.md](08-refunds-and-disputes.md) | Refunds, partial refunds, disputes |
 | 09 | [09-reconciliation.md](09-reconciliation.md) | Reconciliation job against Stripe |
 | 10 | [10-testing.md](10-testing.md) | Unit, integration, concurrency and Stripe CLI tests |
+| 10b | [10b-observability.md](10b-observability.md) | Metrics, correlated logs, and alerts when money is wrong or work is stuck |
 | 11 | [11-frontend-react.md](11-frontend-react.md) | React frontend: product list, checkout, order status |
 | 11b | [11b-e2e-tests.md](11b-e2e-tests.md) | Browser end-to-end tests on every PR (real Stripe test mode), required to merge, with recordings posted on the PR |
 | 12 | [12-mcp-server.md](12-mcp-server.md) | Draft: read-only MCP server over our DB and Stripe |

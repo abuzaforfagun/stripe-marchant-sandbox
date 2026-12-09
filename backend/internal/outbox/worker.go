@@ -23,6 +23,8 @@ type Config struct {
 	// MessageTimeout bounds one message, handler included. A claimed message keeps running after
 	// Run's ctx is cancelled, up to this long. Default 30s.
 	MessageTimeout time.Duration
+	// OnTick, if set, is called on every pass of Run's loop: a heartbeat (plans/10b).
+	OnTick func()
 }
 
 // DefaultMaxAttempts is the attempts a message gets when Config.MaxAttempts is unset. The
@@ -67,9 +69,12 @@ func NewWorker(pool *sql.DB, handlers map[string]Handler, cfg Config, log *slog.
 // shutdown does not redo work that has already happened, such as a sent email.
 func (w *Worker) Run(ctx context.Context) {
 	for ctx.Err() == nil {
+		if w.cfg.OnTick != nil {
+			w.cfg.OnTick()
+		}
 		handled, err := w.ProcessNext(ctx)
 		if err != nil {
-			w.log.Error("outbox", "error", err)
+			w.log.ErrorContext(ctx, "outbox", "error", err)
 		}
 		if handled && err == nil {
 			continue // there may be more: look again straight away
@@ -160,7 +165,7 @@ func (w *Worker) process(ctx context.Context, orderID string) (bool, error) {
 		return true, err
 	}
 	if attempts >= w.cfg.MaxAttempts {
-		w.log.Error("outbox message gave up; needs a person", "message_id", m.ID, "topic", m.Topic,
+		w.log.ErrorContext(ctx, "outbox message gave up; needs a person", "message_id", m.ID, "topic", m.Topic,
 			"order_id", m.OrderID, "attempts", attempts)
 	}
 	return true, fmt.Errorf("outbox: %s for order %s, attempt %d: %w", m.Topic, m.OrderID, attempts, herr)

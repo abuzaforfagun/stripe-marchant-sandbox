@@ -1,4 +1,4 @@
-.PHONY: up down logs migrate seed db-reset reconcile test test-race test-stripe vet lint tidy hooks fe-install fe-dev fe-test fe-lint e2e e2e-ui
+.PHONY: up down logs migrate seed db-reset reconcile obs-up obs-down alerts-test test test-race test-stripe vet lint tidy hooks fe-install fe-dev fe-test fe-lint e2e e2e-ui
 
 # Use the versioned git hooks in .githooks (run once per clone).
 hooks:
@@ -34,6 +34,20 @@ db-reset:
 # One reconciliation pass (plans/09); prints the report. Exit 0 clean, 1 failed, 2 problems found.
 reconcile:
 	docker compose exec backend /reconcile
+
+# Prometheus, Alertmanager and Grafana (plans/10b). Needs the backend running (`make up`).
+# Prometheus :9090, Alertmanager :9093, Grafana :3001.
+obs-up:
+	docker compose --profile obs up -d prometheus alertmanager grafana
+
+obs-down:
+	docker compose --profile obs stop prometheus alertmanager grafana
+
+# Check the alert rules and run their unit tests (observability/prometheus/alerts_test.yml).
+PROMTOOL = docker run --rm -v "$(CURDIR)/observability/prometheus:/rules" -w /rules --entrypoint promtool prom/prometheus:v3.5.0
+alerts-test:
+	$(PROMTOOL) check rules alerts.yml
+	$(PROMTOOL) test rules alerts_test.yml
 
 test:
 	cd backend && go test ./...

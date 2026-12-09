@@ -180,7 +180,7 @@ Run these against real Postgres with the fake gateway, using `-race`.
 - `make reconcile` prints a report that is empty on a healthy database and lists every kind of problem above when one is created.
 
 ## Left for later
-- **Alerting** on a non-empty report, and storing reports in a table to see trends.
+- **Alerting** on a non-empty report: planned in [10b](10b-observability.md). Storing reports in a table to see trends.
 - **Automatic refunds** of money taken for cancelled or expired orders. For now these are reported, and refunded by hand, because the order isn't `paid` (see 08 "Left for later").
 - **Reconciling balance transactions and payouts** (fees, settlement amounts) against the ledger.
 - **Healing beyond 30 days.** Events older than that are gone from Stripe. Step 1 still heals the rows, but the events are never stored.

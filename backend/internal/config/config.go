@@ -25,6 +25,10 @@ type Config struct {
 	ReconcileStuckAfter    time.Duration
 	ReconcileEventLookback time.Duration
 	OrderExpiry            time.Duration
+
+	// MetricsAddr is where /metrics listens (plans/10b), separate from the API. Empty turns
+	// the listener off.
+	MetricsAddr string
 }
 
 // Load reads configuration from environment variables and fails fast
@@ -38,6 +42,12 @@ func Load() (Config, error) {
 		StripeSecretKey:      os.Getenv("STRIPE_SECRET_KEY"),
 		StripePublishableKey: os.Getenv("STRIPE_PUBLISHABLE_KEY"),
 		StripeWebhookSecret:  os.Getenv("STRIPE_WEBHOOK_SECRET"),
+	}
+	// Unset means the default; set to empty (METRICS_ADDR=) turns metrics off.
+	if v, ok := os.LookupEnv("METRICS_ADDR"); ok {
+		cfg.MetricsAddr = v
+	} else {
+		cfg.MetricsAddr = ":2112"
 	}
 	if cfg.DatabaseURL == "" {
 		return Config{}, fmt.Errorf("DATABASE_URL is required")

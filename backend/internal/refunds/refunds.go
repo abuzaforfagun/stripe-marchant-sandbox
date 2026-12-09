@@ -182,7 +182,7 @@ func (s *Service) Create(ctx context.Context, tx *sql.Tx, in CreateInput) (Refun
 		}
 		// Stripe may or may not have made the refund: never mark it failed. It stays pending and
 		// keeps holding its amount until the sweeper finds out.
-		s.log.Warn("refund outcome unknown; left pending for the sweeper", "refund_id", row.ID, "error", callErr)
+		s.log.WarnContext(ctx, "refund outcome unknown; left pending for the sweeper", "refund_id", row.ID, "error", callErr)
 		return row.result(), nil
 	}
 	row, err = s.attachAndApply(ctx, tx, row, r)
@@ -209,7 +209,7 @@ func (s *Service) resume(ctx context.Context, tx *sql.Tx, row Row) (Refund, erro
 	}
 	row, err = s.findOrCreate(ctx, tx, row)
 	if errors.Is(err, errOutcomeUnknown) {
-		s.log.Warn("refund outcome unknown; left pending for the sweeper", "refund_id", row.ID, "error", err)
+		s.log.WarnContext(ctx, "refund outcome unknown; left pending for the sweeper", "refund_id", row.ID, "error", err)
 		return row.result(), nil
 	}
 	return row.result(), err
@@ -307,7 +307,7 @@ func (s *Service) markRejected(ctx context.Context, tx db.DBTX, row Row, callErr
 	if errors.As(callErr, &re) && re.Code != "" {
 		code = re.Code
 	}
-	s.log.Warn("refund rejected by Stripe", "refund_id", row.ID, "error", callErr)
+	s.log.WarnContext(ctx, "refund rejected by Stripe", "refund_id", row.ID, "error", callErr)
 	res, err := tx.ExecContext(ctx,
 		`UPDATE refunds SET status = 'failed', failure_reason = $2
 		 WHERE id = $1::uuid AND status = 'pending' AND stripe_refund_id IS NULL`, row.ID, code)
@@ -330,7 +330,7 @@ func (s *Service) attachAndApply(ctx context.Context, tx db.DBTX, row Row, r pay
 		return row, err
 	}
 	if res.Outcome == Flagged {
-		s.log.Error("refund flagged for review", "refund_id", row.ID, "detail", res.Detail)
+		s.log.ErrorContext(ctx, "refund flagged for review", "refund_id", row.ID, "detail", res.Detail)
 	}
 	return s.relock(ctx, tx, row)
 }

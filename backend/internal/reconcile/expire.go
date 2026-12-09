@@ -25,7 +25,7 @@ func (s *Service) expireOrders(ctx context.Context, r *Report) error {
 		 ORDER BY created_at, id::text LIMIT $2`,
 		s.cfg.OrderExpiry, func(id string) {
 			if err := s.expireOne(ctx, r, id); err != nil {
-				s.itemFailed(r, "order", id, err)
+				s.itemFailed(ctx, r, "order", id, err)
 			}
 		})
 }

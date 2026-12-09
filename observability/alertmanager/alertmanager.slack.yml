@@ -1,0 +1,29 @@
+# Alertmanager config that also posts to Slack (plans/10b-observability.md). To use it:
+#   1. Put a Slack incoming-webhook URL, alone, in observability/alertmanager/slack_url
+#      (git-ignored: the URL is a secret).
+#   2. Set ALERTMANAGER_CONFIG=alertmanager.slack.yml in .env and run `make obs-up`.
+route:
+  receiver: slack
+  group_by: [alertname]
+  group_wait: 30s
+  group_interval: 5m
+  repeat_interval: 4h
+  routes:
+    - matchers: [severity="critical"]
+      receiver: slack
+      repeat_interval: 1h
+
+inhibit_rules:
+  - source_matchers: [alertname="BackendDown"]
+    target_matchers: [alertname!="BackendDown"]
+
+receivers:
+  - name: slack
+    slack_configs:
+      - api_url_file: /etc/alertmanager/slack_url
+        send_resolved: true
+        title: '[{{ .Status | toUpper }}] {{ .CommonLabels.alertname }} ({{ .CommonLabels.severity }})'
+        text: >-
+          {{ range .Alerts }}{{ .Annotations.summary }}
+          Runbook: {{ .Annotations.runbook }}
+          {{ end }}

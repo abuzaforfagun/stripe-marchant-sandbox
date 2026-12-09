@@ -292,7 +292,8 @@ func TestWorkerRecoversHandlerPanic(t *testing.T) {
 func TestWorkerRunStopsOnCancel(t *testing.T) {
 	pool := testdb.Pool(t)
 	// No handlers: this worker claims nothing, so it cannot touch other tests' messages.
-	w := outbox.NewWorker(pool, nil, outbox.Config{Interval: 10 * time.Millisecond}, discard)
+	var ticks atomic.Int32
+	w := outbox.NewWorker(pool, nil, outbox.Config{Interval: 10 * time.Millisecond, OnTick: func() { ticks.Add(1) }}, discard)
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan struct{})
 	go func() {
@@ -305,5 +306,9 @@ func TestWorkerRunStopsOnCancel(t *testing.T) {
 	case <-done:
 	case <-time.After(2 * time.Second):
 		t.Fatal("Run did not return after cancel")
+	}
+	// The heartbeat (plans/10b) beats on every pass, idle ones included.
+	if ticks.Load() < 2 {
+		t.Fatalf("OnTick called %d times", ticks.Load())
 	}
 }
